@@ -1,0 +1,309 @@
+"""实时联网搜索与网页正文安全速读模块（零额外付费 Key，内置 SSRF 防护）。"""
+
+from __future__ import annotations
+
+import html
+import ipaddress
+import logging
+import re
+import socket
+import urllib.parse
+from html.parser import HTMLParser
+from typing import Any
+
+import httpx
+
+logger = logging.getLogger(__name__)
+
+_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+class _TextExtractor(HTMLParser):
+    """基于标准库 HTMLParser 的轻量正文与标题提取器。"""
+
+    SKIP_TAGS = {"script", "style", "noscript", "svg", "iframe", "template"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._skip_depth = 0
+        self._in_title = False
+        self.title_parts: list[str] = []
+        self.text_parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in self.SKIP_TAGS:
+            self._skip_depth += 1
+        elif t == "title":
+            self._in_title = True
+        elif t in ("p", "div", "br", "li", "h1", "h2", "h3", "h4", "tr", "section", "article"):
+            self.text_parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in self.SKIP_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+        elif t == "title":
+            self._in_title = False
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0:
+            return
+        cleaned = data.strip()
+        if not cleaned:
+            return
+        if self._in_title:
+            self.title_parts.append(cleaned)
+        else:
+            self.text_parts.append(cleaned + " ")
+
+
+def _strip_tags(fragment: str) -> str:
+    text = re.sub(r"<[^>]+>", "", fragment)
+    return re.sub(r"\s+", " ", html.unescape(text)).strip()
+
+
+def validate_public_http_url(url: str, *, resolve_dns: bool = True) -> str:
+    """校验 URL 为公网 http/https 地址，阻断 file:// 与内网 SSRF。"""
+    raw = url.strip()
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("仅支持 http:// 或 https:// 公网网页链接。")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("网页链接缺少有效域名或主机名。")
+    if host in ("localhost", "localhost.localdomain") or host.endswith((".local", ".internal")):
+        raise ValueError(f"安全策略禁止访问本地或内网地址：{host}")
+
+    def _check_ip(ip_str: str) -> None:
+        ip = ipaddress.ip_address(ip_str)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            raise ValueError(f"安全策略禁止访问内网或保留地址：{ip_str}")
+
+    try:
+        _check_ip(host)
+        return raw
+    except ValueError as exc:
+        if "安全策略禁止" in str(exc):
+            raise
+
+    if resolve_dns:
+        try:
+            infos = socket.getaddrinfo(host, None)
+            for info in infos:
+                addr = info[4][0]
+                _check_ip(addr)
+        except socket.gaierror as exc:
+            raise ValueError(f"无法解析域名 {host}：{exc}") from exc
+    return raw
+
+
+def parse_duckduckgo_html(page_html: str, max_results: int = 5) -> list[dict[str, str]]:
+    """解析 DuckDuckGo HTML 搜索结果页。"""
+    results: list[dict[str, str]] = []
+    # 匹配结果块中的标题链接与摘要
+    link_matches = list(
+        re.finditer(
+            r'<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
+            page_html,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+    )
+    snippet_matches = list(
+        re.finditer(
+            r'<(?:a|div)[^>]+class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div)>',
+            page_html,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+    )
+    for idx, m in enumerate(link_matches):
+        href = html.unescape(m.group(1)).strip()
+        if "uddg=" in href:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+            if qs.get("uddg"):
+                href = qs["uddg"][0]
+        title = _strip_tags(m.group(2))
+        snippet = _strip_tags(snippet_matches[idx].group(1)) if idx < len(snippet_matches) else ""
+        if title and href.startswith(("http://", "https://")):
+            results.append({"title": title, "url": href, "snippet": snippet})
+        if len(results) >= max_results:
+            break
+    return results
+
+
+def parse_bing_html(page_html: str, max_results: int = 5) -> list[dict[str, str]]:
+    """解析 Bing 搜索结果页（作为中文查询兜底源）。"""
+    results: list[dict[str, str]] = []
+    blocks = re.findall(
+        r'<li[^>]+class="[^"]*b_algo[^"]*"[^>]*>(.*?)</li>',
+        page_html,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    for block in blocks:
+        link = re.search(r'<h2[^>]*>\s*<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', block, flags=re.IGNORECASE | re.DOTALL)
+        if not link:
+            continue
+        href = html.unescape(link.group(1)).strip()
+        title = _strip_tags(link.group(2))
+        snip_m = re.search(r"<p[^>]*>(.*?)</p>", block, flags=re.IGNORECASE | re.DOTALL)
+        snippet = _strip_tags(snip_m.group(1)) if snip_m else ""
+        if title and href.startswith(("http://", "https://")):
+            results.append({"title": title, "url": href, "snippet": snippet})
+        if len(results) >= max_results:
+            break
+    return results
+
+
+def web_search(
+    query: str,
+    max_results: int = 5,
+    http_client: httpx.Client | None = None,
+) -> list[dict[str, str]]:
+    """执行免费联网搜索（DuckDuckGo + Bing 双源容错，自动复用系统代理）。"""
+    q = query.strip()
+    if not q:
+        raise ValueError("搜索关键词不能为空。")
+    limit = max(1, min(8, int(max_results)))
+    headers = {"User-Agent": _USER_AGENT, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}
+
+    def _run(client: httpx.Client) -> list[dict[str, str]]:
+        # 1. 优先尝试 DuckDuckGo HTML
+        try:
+            resp = client.get(
+                "https://html.duckduckgo.com/html/",
+                params={"q": q},
+                headers=headers,
+                follow_redirects=True,
+                timeout=12.0,
+            )
+            if resp.status_code == 200:
+                items = parse_duckduckgo_html(resp.text, max_results=limit)
+                if items:
+                    return items
+        except Exception as exc:
+            logger.debug("DuckDuckGo 搜索失败，准备切换 Bing 兜底：%s", exc)
+
+        # 2. Bing 中文兜底
+        try:
+            resp = client.get(
+                "https://cn.bing.com/search",
+                params={"q": q, "setlang": "zh-Hans"},
+                headers=headers,
+                follow_redirects=True,
+                timeout=12.0,
+            )
+            if resp.status_code == 200:
+                items = parse_bing_html(resp.text, max_results=limit)
+                if items:
+                    return items
+        except Exception as exc:
+            logger.warning("Bing 兜底搜索失败：%s", exc)
+        return []
+
+    if http_client is not None:
+        return _run(http_client)
+    with httpx.Client(timeout=12.0) as client:
+        return _run(client)
+
+
+def fetch_webpage(
+    url: str,
+    max_chars: int = 5000,
+    http_client: httpx.Client | None = None,
+    *,
+    resolve_dns: bool = True,
+) -> dict[str, str]:
+    """安全抓取公网网页标题与纯文本正文。"""
+    safe_url = validate_public_http_url(url, resolve_dns=resolve_dns)
+    headers = {"User-Agent": _USER_AGENT, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}
+
+    def _get(client: httpx.Client) -> httpx.Response:
+        return client.get(safe_url, headers=headers, follow_redirects=True, timeout=15.0)
+
+    if http_client is not None:
+        resp = _get(http_client)
+    else:
+        with httpx.Client(timeout=15.0) as client:
+            resp = _get(client)
+
+    resp.raise_for_status()
+    content_type = resp.headers.get("content-type", "").lower()
+    if "html" in content_type or "<html" in resp.text[:500].lower():
+        parser = _TextExtractor()
+        parser.feed(resp.text)
+        title = " ".join(parser.title_parts).strip() or safe_url
+        raw_text = "".join(parser.text_parts)
+        lines = [re.sub(r"\s+", " ", ln).strip() for ln in raw_text.splitlines()]
+        clean_text = "\n".join(ln for ln in lines if ln)
+    else:
+        title = safe_url
+        clean_text = resp.text.strip()
+
+    if len(clean_text) > max_chars:
+        clean_text = clean_text[:max_chars].rstrip() + "\n……（网页正文较长，已截断）"
+
+    return {
+        "title": title,
+        "url": str(resp.url),
+        "content": clean_text or "（网页未提取到可读正文，可能依赖前端动态渲染）",
+    }
+
+
+def format_search_results(query: str, results: list[dict[str, str]]) -> str:
+    if not results:
+        return f"未检索到与「{query}」相关的联网结果，请换个关键词重试。"
+    lines = [f"**联网搜索：{query}**", ""]
+    for idx, item in enumerate(results, start=1):
+        lines.append(f"{idx}. **[{item['title']}]({item['url']})**")
+        if item.get("snippet"):
+            lines.append(f"   {item['snippet']}")
+    return "\n".join(lines)
+
+
+def fetch_weather(city: str = "上海", http_client: httpx.Client | None = None) -> str:
+    """查询免费实时天气与今明预报（基于 wttr.in JSON API，免 Key）。"""
+    target = city.strip() or "上海"
+    encoded = urllib.parse.quote(target)
+    url = f"https://wttr.in/{encoded}?format=j1&lang=zh"
+    headers = {"User-Agent": _USER_AGENT}
+
+    if http_client is not None:
+        resp = http_client.get(url, headers=headers, timeout=10.0)
+    else:
+        with httpx.Client(timeout=10.0) as client:
+            resp = client.get(url, headers=headers)
+    resp.raise_for_status()
+    data = resp.json()
+
+    current = (data.get("current_condition") or [{}])[0]
+    weather_days = data.get("weather") or []
+
+    desc_list = current.get("lang_zh") or current.get("weatherDesc") or [{}]
+    desc = str(desc_list[0].get("value") or "未知")
+    temp_c = current.get("temp_C", "?")
+    feels_c = current.get("FeelsLikeC", "?")
+    humidity = current.get("humidity", "?")
+    wind = current.get("windspeedKmph", "?")
+
+    lines = [
+        f"**{target} 实时天气**",
+        f"- 当前：**{desc}** · **{temp_c}°C**（体感 {feels_c}°C）",
+        f"- 湿度：{humidity}% · 风速：{wind} km/h",
+    ]
+    day_labels = ("今天", "明天", "后天")
+    if weather_days:
+        lines.append("")
+        lines.append("**未来预报**")
+        for idx, day in enumerate(weather_days[:3]):
+            label = day_labels[idx] if idx < len(day_labels) else str(day.get("date", ""))
+            min_t = day.get("mintempC", "?")
+            max_t = day.get("maxtempC", "?")
+            hourly = day.get("hourly") or []
+            rain_chances = [int(h.get("chanceofrain", 0) or 0) for h in hourly]
+            max_rain = max(rain_chances) if rain_chances else 0
+            rain_tip = f" · 降雨概率 {max_rain}%" if max_rain >= 20 else ""
+            lines.append(f"- {label}（{day.get('date', '')}）：{min_t}°C ~ {max_t}°C{rain_tip}")
+    return "\n".join(lines)

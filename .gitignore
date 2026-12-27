@@ -1,0 +1,18 @@
+# 本地密钥与运行时数据（严禁提交）
+.env
+data/
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+# Python 构建与缓存
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+.pytest_cache/
