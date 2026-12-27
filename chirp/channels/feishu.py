@@ -97,6 +97,73 @@ def clean_feishu_text(raw_content: str) -> str:
     return cleaned
 
 
+def parse_feishu_post_content(
+    raw_content: str,
+    *,
+    bot_open_id: str | None = None,
+) -> dict[str, Any]:
+    """解析飞书 post 富文本消息，提取标题、纯文本、嵌入图片(img)与嵌入文件(file/media)。"""
+    try:
+        parsed = json.loads(raw_content)
+    except (ValueError, TypeError):
+        return {"title": "", "text": "", "files": [], "images": []}
+    if not isinstance(parsed, dict):
+        return {"title": "", "text": "", "files": [], "images": []}
+
+    body: dict[str, Any] = parsed
+    if "content" not in body:
+        for val in parsed.values():
+            if isinstance(val, dict) and "content" in val:
+                body = val
+                break
+
+    title = str(body.get("title") or "").strip()
+    blocks = body.get("content") or []
+    lines: list[str] = []
+    files: list[dict[str, str]] = []
+    images: list[dict[str, str]] = []
+
+    if isinstance(blocks, list):
+        for para in blocks:
+            if not isinstance(para, list):
+                continue
+            seg_texts: list[str] = []
+            for elem in para:
+                if not isinstance(elem, dict):
+                    continue
+                tag = str(elem.get("tag") or "").lower()
+                if tag == "text":
+                    t = str(elem.get("text") or "")
+                    if t:
+                        seg_texts.append(t)
+                elif tag == "a":
+                    t = str(elem.get("text") or elem.get("href") or "")
+                    if t:
+                        seg_texts.append(t)
+                elif tag == "at":
+                    uid = str(elem.get("user_id") or "")
+                    if bot_open_id and uid == bot_open_id:
+                        continue
+                    uname = str(elem.get("user_name") or "").strip()
+                    if uname:
+                        seg_texts.append(f"@{uname}")
+                elif tag == "img":
+                    ikey = str(elem.get("image_key") or "").strip()
+                    if ikey:
+                        images.append({"image_key": ikey})
+                elif tag in ("file", "media"):
+                    fkey = str(elem.get("file_key") or "").strip()
+                    if fkey:
+                        fname = str(elem.get("file_name") or "").strip() or "附件文件"
+                        files.append({"file_key": fkey, "file_name": fname, "resource_type": "file"})
+            line = "".join(seg_texts).strip()
+            if line:
+                lines.append(line)
+
+    combined = _MENTION_PATTERN.sub("", "\n".join(lines)).strip()
+    return {"title": title, "text": combined, "files": files, "images": images}
+
+
 def is_bot_mentioned(mentions: Any, bot_open_id: str | None) -> bool:
     """判断群聊消息是否真正 @ 了本机器人（防群友互相 @ 误触）。"""
     if not mentions:
@@ -652,6 +719,24 @@ class FeishuChannel(BaseChannel):
             except Exception:
                 pass
 
+    def _record_staged_attachment_turn(self, session_id: str, kind: str, name: str) -> None:
+        """将已收到附件的事实轻量写入对话历史，避免多轮对话上下文滞后误导模型。"""
+        try:
+            self.storage.append_message(
+                session_id,
+                "user",
+                f"[已发送{kind}：{name}]",
+                max_history=self.config.chat_max_history,
+            )
+            self.storage.append_message(
+                session_id,
+                "assistant",
+                f"已收到并暂存{kind}《{name}》，可直接让我读取、分析或总结。",
+                max_history=self.config.chat_max_history,
+            )
+        except Exception as exc:
+            logger.debug("写入附件暂存历史记录失败（忽略）：%s", exc)
+
     def _handle_message_event(self, data: Any) -> None:
         """接收飞书 im.message.receive_v1 事件（自动记住被 @ 群友 + 群聊爬楼缓存 + 精准 @ 响应）。"""
         try:
@@ -739,6 +824,120 @@ class FeishuChannel(BaseChannel):
                         f"last_forwardable_msg:{session_id}",
                         json.dumps({"message_id": message_id, "msg_type": msg_type}, ensure_ascii=False),
                     )
+                    received_at = time.strftime("%Y-%m-%d %H:%M:%S")
+                    if msg_type == "post":
+                        post_info = parse_feishu_post_content(
+                            str(getattr(message, "content", "") or ""),
+                            bot_open_id=self._bot_open_id,
+                        )
+                        post_text = str(post_info.get("text") or "").strip()
+                        post_title = str(post_info.get("title") or "").strip()
+                        post_files = post_info.get("files") or []
+                        post_images = post_info.get("images") or []
+
+                        if post_files:
+                            pf = post_files[-1]
+                            fname = str(pf.get("file_name") or "附件文件")
+                            fkey = str(pf.get("file_key") or "")
+                            payload_json = json.dumps(
+                                {
+                                    "message_id": message_id,
+                                    "file_key": fkey,
+                                    "file_name": fname,
+                                    "resource_type": "file",
+                                    "received_at": received_at,
+                                },
+                                ensure_ascii=False,
+                            )
+                            self.storage.set_kv(f"last_file_msg:{session_id}", payload_json)
+                            if is_audio_filename(fname):
+                                self.storage.set_kv(f"last_audio_msg:{session_id}", payload_json)
+                            elif is_image_filename(fname):
+                                self.storage.set_kv(f"last_image_msg:{session_id}", payload_json)
+                            self._record_staged_attachment_turn(session_id, "文件", fname)
+                            if post_text and self._on_message is not None:
+                                auto_msg = IncomingMessage(
+                                    session_id=session_id,
+                                    text=f"/读文件 {post_text}",
+                                    sender_id=open_id,
+                                    chat_id=chat_id,
+                                    chat_type=chat_type or "p2p",
+                                    channel="feishu",
+                                )
+                                self._executor.submit(self._process_incoming_async, message_id, auto_msg)
+                                return
+                            self._executor.submit(
+                                self._reply_card,
+                                message_id,
+                                f"已收到文件：{fname}",
+                                (
+                                    f"已暂存文件 **`{fname}`**（支持 PDF / Word / Excel / TXT / MD / CSV）：\n\n"
+                                    "- 发送 **`/读文件 [提问]`** 或直接说 *“帮我总结这个文件”* → 提炼核心要点、图表与行动项；\n"
+                                    "- 发送 **`/转发`** 或说 *“转到群里”* → 原样转发到群。"
+                                ),
+                                "green",
+                            )
+                            return
+
+                        if post_images:
+                            pimg = post_images[-1]
+                            ikey = str(pimg.get("image_key") or "")
+                            self.storage.set_kv(
+                                f"last_image_msg:{session_id}",
+                                json.dumps(
+                                    {
+                                        "message_id": message_id,
+                                        "image_key": ikey,
+                                        "file_key": ikey,
+                                        "resource_type": "image",
+                                        "received_at": received_at,
+                                    },
+                                    ensure_ascii=False,
+                                ),
+                            )
+                            self._record_staged_attachment_turn(session_id, "图片", "图片/截图")
+                            if (
+                                self.config.vision_ready
+                                and self._on_message is not None
+                                and (post_text or self.config.gemini_auto_analyze_image)
+                            ):
+                                cmd_text = f"/看图 {post_text}".strip()
+                                auto_msg = IncomingMessage(
+                                    session_id=session_id,
+                                    text=cmd_text,
+                                    sender_id=open_id,
+                                    chat_id=chat_id,
+                                    chat_type=chat_type or "p2p",
+                                    channel="feishu",
+                                )
+                                self._executor.submit(self._process_incoming_async, message_id, auto_msg)
+                                return
+                            self._executor.submit(
+                                self._reply_card,
+                                message_id,
+                                "已收到图片",
+                                (
+                                    "已暂存这张 **图片**：\n\n"
+                                    "- 发送 **`/看图 [提问]`** 或直接问我（如 *“提取图里文字”* / *“解释报错”*）→ 多模态识图；\n"
+                                    "- 发送 **`/转发 [群名]`** 或说 *“转到群里”* → 原样转发图片到群。"
+                                ),
+                                "green",
+                            )
+                            return
+
+                        # 无附件、无标题且不含飞书动态链接的纯富文本消息，直接按正常文字对话处理
+                        if not post_title and post_text and not is_feishu_share_text(post_text) and self._on_message is not None:
+                            incoming_post = IncomingMessage(
+                                session_id=session_id,
+                                text=post_text,
+                                sender_id=open_id,
+                                chat_id=chat_id,
+                                chat_type=chat_type or "p2p",
+                                channel="feishu",
+                            )
+                            self._executor.submit(self._process_incoming_async, message_id, incoming_post)
+                            return
+
                     if msg_type == "image":
                         try:
                             img_meta = json.loads(str(getattr(message, "content", "") or "{}"))
@@ -754,10 +953,12 @@ class FeishuChannel(BaseChannel):
                                         "image_key": image_key,
                                         "file_key": image_key,
                                         "resource_type": "image",
+                                        "received_at": received_at,
                                     },
                                     ensure_ascii=False,
                                 ),
                             )
+                            self._record_staged_attachment_turn(session_id, "图片", "图片/截图")
                             if (
                                 self.config.vision_ready
                                 and self.config.gemini_auto_analyze_image
@@ -801,10 +1002,12 @@ class FeishuChannel(BaseChannel):
                                         "file_key": file_key,
                                         "file_name": "feishu_voice.ogg",
                                         "resource_type": "file",
+                                        "received_at": received_at,
                                     },
                                     ensure_ascii=False,
                                 ),
                             )
+                            self._record_staged_attachment_turn(session_id, "语音", "feishu_voice.ogg")
                             if (
                                 self.config.gemini_ready
                                 and self.config.gemini_auto_transcribe_voice
@@ -847,10 +1050,12 @@ class FeishuChannel(BaseChannel):
                                     "file_key": file_key,
                                     "file_name": file_name,
                                     "resource_type": "file",
+                                    "received_at": received_at,
                                 },
                                 ensure_ascii=False,
                             )
                             self.storage.set_kv(f"last_file_msg:{session_id}", payload_json)
+                            self._record_staged_attachment_turn(session_id, "文件", file_name)
                             if is_audio_filename(file_name):
                                 self.storage.set_kv(f"last_audio_msg:{session_id}", payload_json)
                                 self._executor.submit(

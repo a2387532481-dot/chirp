@@ -27,7 +27,7 @@ from .web_tools import fetch_weather, fetch_webpage, format_search_results, web_
 
 logger = logging.getLogger(__name__)
 
-HELP_TEXT = """**小鸡 · CHIRP（v2.0.0 · 多模型 Skill-Agent 随身中枢）**
+HELP_TEXT = """**小鸡 · CHIRP（v2.0.1 · 多模型 Skill-Agent 随身中枢）**
 
 **多模型路由与去 AI 味风格**
 - `/风格 [极简|职场|犀利|朋友]` — 切换去口癖人设（支持 DeepSeek / 通义千问 / Gemini 自动降级）

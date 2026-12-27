@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import datetime as dt
+import io
 import json
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 
 from chirp.channels.base import IncomingMessage
+from chirp.channels.feishu import FeishuChannel, parse_feishu_post_content
 from chirp.config import PROJECT_ROOT, BotConfig, load_config
+from chirp.doc_reader import extract_document_text
 from chirp.knowledge_rag import KnowledgeRAG, chunk_text
 from chirp.llm_brain import LLMBrain
 from chirp.memory_reader import MemoryVaultReader
@@ -260,6 +265,124 @@ class TestV20Architecture(unittest.TestCase):
         self.assertEqual(cfg.gemini_proxy, "http://127.0.0.1:7890")
         self.assertEqual(cfg.resolve_provider_chain("chat")[:2], ["deepseek", "qwen"])
         self.assertEqual(cfg.resolve_provider_chain("vision")[0], "qwen")
+
+    def test_post_mixed_text_and_file_auto_triggers_read_and_system_prompt_injection(self) -> None:
+        # 1. 验证飞书 post 富文本（文字 + 表格附件）解析
+        raw_post = json.dumps(
+            {
+                "title": "",
+                "content": [
+                    [{"tag": "text", "text": "解析并总结这份表格的信息"}],
+                    [{"tag": "media", "file_key": "fk_xlsx_1", "file_name": "产品参数对比.xlsx"}],
+                ],
+            },
+            ensure_ascii=False,
+        )
+        parsed = parse_feishu_post_content(raw_post)
+        self.assertEqual(parsed["text"], "解析并总结这份表格的信息")
+        self.assertEqual(len(parsed["files"]), 1)
+        self.assertEqual(parsed["files"][0]["file_name"], "产品参数对比.xlsx")
+
+        # 2. 验证飞书通道收到 post 混排时，自动暂存并一步派发 `/读文件 <文字>`
+        dispatched: list[IncomingMessage] = []
+        fs = FeishuChannel(self.config, self.storage)
+        self.addCleanup(fs.stop)
+        fs._on_message = lambda msg: dispatched.append(msg) or SimpleNamespace(title="小鸡", content="ok", card_template="blue")  # type: ignore
+        fs._reply_card = lambda *a, **kw: None  # type: ignore
+        fs._process_incoming_async = lambda mid, inc: dispatched.append(inc)  # type: ignore
+
+        fake_event = SimpleNamespace(
+            event=SimpleNamespace(
+                message=SimpleNamespace(
+                    message_id="om_post_001",
+                    chat_id="oc_p2p_1",
+                    chat_type="p2p",
+                    message_type="post",
+                    content=raw_post,
+                    mentions=[],
+                ),
+                sender=SimpleNamespace(sender_id=SimpleNamespace(open_id="ou_user_1")),
+            )
+        )
+        fs._handle_message_event(fake_event)
+        fs._executor.shutdown(wait=True)
+
+        self.assertEqual(len(dispatched), 1)
+        self.assertEqual(dispatched[0].text, "/读文件 解析并总结这份表格的信息")
+        saved_meta = json.loads(self.storage.get_kv("last_file_msg:feishu:oc_p2p_1") or "{}")
+        self.assertEqual(saved_meta.get("file_name"), "产品参数对比.xlsx")
+
+        # 3. 验证系统提示词显式注入已暂存文件，且自然语言可触发工具调用
+        captured_system: list[str] = []
+        call_step = {"n": 0}
+
+        def openai_handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            captured_system.append(str(body["messages"][0]["content"]))
+            call_step["n"] += 1
+            if call_step["n"] == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "tool_calls": [
+                                        {
+                                            "id": "call_read_1",
+                                            "type": "function",
+                                            "function": {"name": "read_last_uploaded_file", "arguments": "{}"},
+                                        }
+                                    ],
+                                }
+                            }
+                        ]
+                    },
+                )
+            tool_msg = body["messages"][-1]["content"]
+            self.assertIn("Lite 20W", tool_msg)
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"role": "assistant", "content": "已解析《产品参数对比.xlsx》，覆盖 Lite 20W 与 Pro 35W。"}}]},
+            )
+
+        # 构造含空单元格（跳过 B 列）的 .xlsx 验证对齐提取
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr(
+                "xl/sharedStrings.xml",
+                '<?xml version="1.0" encoding="UTF-8"?><sst>'
+                "<si><t>参数项</t></si><si><t>Lite 20W</t></si><si><t>Pro 35W</t></si>"
+                "<si><t>售价</t></si><si><t>149</t></si></sst>",
+            )
+            zf.writestr(
+                "xl/worksheets/sheet1.xml",
+                '<?xml version="1.0" encoding="UTF-8"?><worksheet><sheetData>'
+                '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="s"><v>2</v></c></row>'
+                '<row r="2"><c r="A2" t="s"><v>3</v></c><c r="C2" t="s"><v>4</v></c></row>'
+                "</sheetData></worksheet>",
+            )
+        xlsx_bytes = buf.getvalue()
+        extracted = extract_document_text("产品参数对比.xlsx", xlsx_bytes)
+        self.assertIn("售价 |  | 149", extracted)
+
+        oai_http = httpx.Client(transport=httpx.MockTransport(openai_handler))
+        self.addCleanup(oai_http.close)
+        fake_fs = FakeFeishuV20(image_bytes=xlsx_bytes)
+        brain = LLMBrain(
+            self.config,
+            self.storage,
+            TriBodyClient(),
+            MemoryVaultReader(self.config.memory_vault_dir),
+            feishu_channel=fake_fs,
+            openai_http_client=oai_http,
+        )
+        ans = brain.chat("feishu:oc_p2p_1", "帮我总结这个文件")
+        self.assertIn("产品参数对比.xlsx", captured_system[0])
+        self.assertIn("read_last_uploaded_file", captured_system[0])
+        self.assertIn("Lite 20W", ans)
 
 
 if __name__ == "__main__":

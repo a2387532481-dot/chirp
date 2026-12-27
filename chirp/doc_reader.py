@@ -56,6 +56,19 @@ def _extract_docx(raw: bytes) -> str:
     return "\n".join(paragraphs)
 
 
+def _col_ref_to_index(cell_ref: str) -> int | None:
+    """将 Excel 单元格坐标（如 'C12' / 'AA3'）转为 0-based 列索引。"""
+    col = 0
+    found = False
+    for ch in cell_ref:
+        if ch.isalpha():
+            col = col * 26 + (ord(ch.upper()) - ord("A") + 1)
+            found = True
+        else:
+            break
+    return (col - 1) if found else None
+
+
 def _extract_xlsx(raw: bytes, max_rows: int = 200) -> str:
     with zipfile.ZipFile(io.BytesIO(raw)) as zf:
         names = zf.namelist()
@@ -96,7 +109,18 @@ def _extract_xlsx(raw: bytes, max_rows: int = 200) -> str:
                         s_idx = int(val_text)
                         if 0 <= s_idx < len(shared_strings):
                             val_text = shared_strings[s_idx]
-                    cells.append(val_text)
+                    col_idx = _col_ref_to_index(c.attrib.get("r", ""))
+                    if col_idx is not None and col_idx < 64:
+                        while len(cells) < col_idx:
+                            cells.append("")
+                        if len(cells) == col_idx:
+                            cells.append(val_text)
+                        else:
+                            cells[col_idx] = val_text
+                    else:
+                        cells.append(val_text)
+                while cells and not cells[-1]:
+                    cells.pop()
                 if any(cells):
                     lines.append(" | ".join(cells))
                     row_count += 1

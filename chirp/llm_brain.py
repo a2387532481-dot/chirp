@@ -47,8 +47,9 @@ BASE_SYSTEM_PROMPT = """你是「小鸡 · CHIRP」，主人与团队的随身�
 核心准则：
 1. 全程简体中文，思考敏锐、直击要害、输出精炼有条理。
 2. 涉及实时状态、项目记忆、知识库检索、联网搜索、待办、定时提醒、群爬楼、代发群消息、识图、语音转写或读文件时，直接调用工具，严禁编造。
-3. 代发群消息时，优先利用下方“已知飞书群/已知群友”直接一步调用 `send_feishu_group_message`；若用户要求 @ 某人，把人名或 open_id 填入 `at_users`。
-4. 遇到飞书内部动态/圈子链接（`feishu.cn` / `larkoffice.com` 等），严禁调用 `read_webpage` 抓登录页；若用户想发到群里，直接调用 `forward_last_message_to_group` 原样转发。"""
+3. 若下方“当前会话已暂存附件”列出了刚收到的文件/图片/语音，当用户让你总结、分析、解析、查看或转写时，必须立刻调用对应工具（`read_last_uploaded_file` / `analyze_last_image` / `transcribe_last_audio`）；若工具返回报错，须如实转达具体报错信息，严禁谎称没收到附件。
+4. 代发群消息时，优先利用下方“已知飞书群/已知群友”直接一步调用 `send_feishu_group_message`；若用户要求 @ 某人，把人名或 open_id 填入 `at_users`。
+5. 遇到飞书内部动态/圈子链接（`feishu.cn` / `larkoffice.com` 等），严禁调用 `read_webpage` 抓登录页；若用户想发到群里，直接调用 `forward_last_message_to_group` 原样转发。"""
 
 TOOL_STATUS_HINTS = {
     "get_tribody_status": "正在查询 TriBody 状态…",
@@ -530,13 +531,46 @@ class LLMBrain:
     def set_active_style(self, style_key: str) -> None:
         self.storage.set_kv("active_style", style_key)
 
-    def _build_system_prompt(self, user_text: str = "") -> str:
+    def _build_staged_attachments_block(self, session_id: str) -> str:
+        """读取当前会话已暂存的文件/图片/语音元信息，注入 System Prompt 防止模型误报附件为空。"""
+        if not session_id:
+            return ""
+        items: list[str] = []
+        slots = (
+            ("last_file_msg", "最新文件", "read_last_uploaded_file", "未命名文件"),
+            ("last_image_msg", "最新图片", "analyze_last_image", "图片/截图"),
+            ("last_audio_msg", "最新语音", "transcribe_last_audio", "语音/音频"),
+        )
+        for prefix, label, tool_name, fallback_name in slots:
+            raw = self.storage.get_kv(f"{prefix}:{session_id}")
+            if not raw:
+                continue
+            try:
+                meta = json.loads(raw)
+            except ValueError:
+                continue
+            name = str(meta.get("file_name") or fallback_name)
+            ts = str(meta.get("received_at") or "").strip()
+            ts_note = f"，收到时间：{ts}" if ts else ""
+            items.append(f"- {label}：《{name}》{ts_note} → 涉及读取/分析/总结/识别/转写时必须立刻调用 `{tool_name}`")
+        if not items:
+            return ""
+        return (
+            "【当前会话已暂存待处理附件（系统已成功收到，你可直接调工具读取，严禁回复“没收到文件/附件为空”）】\n"
+            + "\n".join(items)
+        )
+
+    def _build_system_prompt(self, user_text: str = "", *, session_id: str = "") -> str:
         now = dt.datetime.now()
         weekday = _WEEKDAY_CN[now.weekday()]
         parts = [
             f"{BASE_SYSTEM_PROMPT}\n\n当前时间：{now.strftime('%Y-%m-%d %H:%M')}（{weekday}）",
             build_style_instruction(self.get_active_style()),
         ]
+
+        staged_block = self._build_staged_attachments_block(session_id)
+        if staged_block:
+            parts.append(staged_block)
 
         memories = self.storage.list_user_memories(limit=15)
         if memories:
@@ -1266,7 +1300,7 @@ class LLMBrain:
             )
 
         stored_user_text = f"[发言人：{sender_name}] {user_text}" if (is_group and sender_name) else user_text
-        system_instruction = self._build_system_prompt(user_text)
+        system_instruction = self._build_system_prompt(user_text, session_id=session_id)
 
         t0 = time.perf_counter()
         last_error: tuple[str, str, Exception] | None = None
@@ -1381,7 +1415,7 @@ class LLMBrain:
             "2. **文字/报错/数据提取**：准确提取图中代码、表格或报错信息；\n"
             "3. **行动建议**（如适用）。"
         )
-        system_prompt = self._build_system_prompt(prompt)
+        system_prompt = self._build_system_prompt(prompt, session_id=session_id)
 
         t0 = time.perf_counter()
         last_error: tuple[str, str, Exception] | None = None
