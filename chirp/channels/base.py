@@ -20,16 +20,18 @@ class IncomingMessage:
     chat_id: str = ""
     chat_type: str = "p2p"  # p2p / group / cli
     channel: str = "local"
+    proactive: bool = False  # 群聊免 @ 主动插话标记
     on_stream_update: StreamUpdateCallback | None = None
 
 
 @dataclass
 class RouterReply:
-    """路由器返回的结构化回复（支持卡片标题与色板）。"""
+    """路由器返回的结构化回复（as_card=False 时飞书采用原生纯文本回复，像真人聊天）。"""
 
     content: str
     title: str = "小鸡"
     card_template: str = "blue"
+    as_card: bool = True
 
 
 @dataclass

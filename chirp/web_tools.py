@@ -170,37 +170,37 @@ def web_search(
     headers = {"User-Agent": _USER_AGENT, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}
 
     def _run(client: httpx.Client) -> list[dict[str, str]]:
-        # 1. 优先尝试 DuckDuckGo HTML
-        try:
-            resp = client.get(
-                "https://html.duckduckgo.com/html/",
-                params={"q": q},
-                headers=headers,
-                follow_redirects=True,
-                timeout=12.0,
-            )
-            if resp.status_code == 200:
-                items = parse_duckduckgo_html(resp.text, max_results=limit)
-                if items:
-                    return items
-        except Exception as exc:
-            logger.debug("DuckDuckGo 搜索失败，准备切换 Bing 兜底：%s", exc)
-
-        # 2. Bing 中文兜底
+        # 1. 国内直连优先尝试 Bing 中文（避免无代理环境 DuckDuckGo 长时间超时）
         try:
             resp = client.get(
                 "https://cn.bing.com/search",
                 params={"q": q, "setlang": "zh-Hans"},
                 headers=headers,
                 follow_redirects=True,
-                timeout=12.0,
+                timeout=8.0,
             )
             if resp.status_code == 200:
                 items = parse_bing_html(resp.text, max_results=limit)
                 if items:
                     return items
         except Exception as exc:
-            logger.warning("Bing 兜底搜索失败：%s", exc)
+            logger.debug("Bing 搜索失败，准备切换 DuckDuckGo 兜底：%s", exc)
+
+        # 2. DuckDuckGo HTML 兜底
+        try:
+            resp = client.get(
+                "https://html.duckduckgo.com/html/",
+                params={"q": q},
+                headers=headers,
+                follow_redirects=True,
+                timeout=8.0,
+            )
+            if resp.status_code == 200:
+                items = parse_duckduckgo_html(resp.text, max_results=limit)
+                if items:
+                    return items
+        except Exception as exc:
+            logger.warning("DuckDuckGo 兜底搜索失败：%s", exc)
         return []
 
     if http_client is not None:
@@ -241,6 +241,20 @@ def fetch_webpage(
     else:
         title = safe_url
         clean_text = resp.text.strip()
+
+    if len(clean_text) < 120 and http_client is None:
+        # 疑似 JS 前端动态渲染页（知乎/公众号/SPA 等），在 SSRF 校验通过后尝试 Jina Reader 提取正文
+        try:
+            with httpx.Client(timeout=15.0) as jina_client:
+                j_resp = jina_client.get(
+                    f"https://r.jina.ai/{safe_url}",
+                    headers={"User-Agent": _USER_AGENT, "Accept": "text/plain"},
+                    follow_redirects=True,
+                )
+                if j_resp.status_code == 200 and len(j_resp.text.strip()) > len(clean_text):
+                    clean_text = j_resp.text.strip()
+        except Exception as exc:
+            logger.debug("Jina Reader 兜底提取失败（忽略）：%s", exc)
 
     if len(clean_text) > max_chars:
         clean_text = clean_text[:max_chars].rstrip() + "\n……（网页正文较长，已截断）"

@@ -1,13 +1,16 @@
-"""轻量本地知识库 RAG 引擎（中英文混合 2-gram + BM25 相关性检索，零重型依赖，支持引用溯源）。"""
+"""轻量本地知识库 RAG 引擎（中英文 2-gram BM25 + 阿里云百炼语义向量混合检索，自动无感降级）。"""
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections import Counter
-from typing import Any
+from typing import Any, Callable
 
 from .storage import BotStorage
+
+EmbedderFunc = Callable[[list[str]], list[list[float]]]
 
 _TOKEN_RE = re.compile(r"[a-z0-9_]+|[\u4e00-\u9fff]+", flags=re.IGNORECASE)
 _STOP_WORDS = {"的", "了", "是", "在", "和", "与", "我", "你", "他", "这", "那", "吗", "呢", "啊", "吧", "把", "被", "也", "都", "就"}
@@ -71,16 +74,60 @@ def chunk_text(text: str, *, chunk_size: int = 420, overlap: int = 60) -> list[s
     return chunks
 
 
-class KnowledgeRAG:
-    """基于 SQLite 持久化分块与 BM25 的轻量知识库检索器。"""
+def _cosine_similarity(a: list[float], b: list[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = 0.0
+    na = 0.0
+    nb = 0.0
+    for x, y in zip(a, b):
+        dot += x * y
+        na += x * x
+        nb += y * y
+    denom = math.sqrt(na) * math.sqrt(nb)
+    return (dot / denom) if denom > 1e-12 else 0.0
 
-    def __init__(self, storage: BotStorage) -> None:
+
+def _parse_embedding(raw: str) -> list[float] | None:
+    if not raw:
+        return None
+    try:
+        arr = json.loads(raw)
+        if isinstance(arr, list) and arr:
+            return [float(v) for v in arr]
+    except Exception:
+        return None
+    return None
+
+
+class KnowledgeRAG:
+    """基于 SQLite 持久化分块 + BM25 + 语义向量混合打分的轻量知识库检索器。"""
+
+    def __init__(self, storage: BotStorage, embedder: EmbedderFunc | None = None) -> None:
         self.storage = storage
+        self._embedder = embedder
+
+    def set_embedder(self, embedder: EmbedderFunc | None) -> None:
+        self._embedder = embedder
+
+    def _safe_embed(self, texts: list[str]) -> list[list[float]]:
+        if self._embedder is None or not texts:
+            return []
+        try:
+            vecs = self._embedder(texts)
+            if isinstance(vecs, list) and len(vecs) == len(texts):
+                return vecs
+        except Exception:
+            pass
+        return []
 
     def index_bookmark(self, bookmark_id: int, tag: str, content: str) -> int:
         title = f"收藏 #{bookmark_id} [{tag}]"
         chunks = chunk_text(content)
-        return self.storage.upsert_knowledge_chunks("bookmark", str(bookmark_id), title, chunks)
+        vecs = self._safe_embed([f"{title}\n{c}" for c in chunks])
+        return self.storage.upsert_knowledge_chunks(
+            "bookmark", str(bookmark_id), title, chunks, embeddings=vecs or None
+        )
 
     def remove_bookmark(self, bookmark_id: int) -> int:
         return self.storage.delete_knowledge_source("bookmark", str(bookmark_id))
@@ -88,7 +135,14 @@ class KnowledgeRAG:
     def index_document(self, file_name: str, content: str) -> int:
         title = f"文档 {file_name}"
         chunks = chunk_text(content)
-        return self.storage.upsert_knowledge_chunks("document", file_name, title, chunks)
+        # 长文档前 30 个分块自动向量化（兼顾速度与覆盖），其余保留 BM25 索引
+        vecs = self._safe_embed([f"{title}\n{c}" for c in chunks[:30]])
+        padded: list[list[float]] | None = None
+        if vecs:
+            padded = list(vecs) + [[] for _ in range(max(0, len(chunks) - len(vecs)))]
+        return self.storage.upsert_knowledge_chunks(
+            "document", file_name, title, chunks, embeddings=padded
+        )
 
     def sync_unindexed_bookmarks(self) -> int:
         """兼容历史数据：把尚未进入分块表的收藏记录补建索引。"""
@@ -105,7 +159,7 @@ class KnowledgeRAG:
         return added
 
     def search(self, query: str, *, top_k: int = 5) -> list[dict[str, Any]]:
-        """使用 BM25 对知识库分块打分，返回带引用来源的 Top-K 片段。"""
+        """混合检索（有向量时 0.65 语义余弦 + 0.35 BM25，无向量时无感回退纯 BM25）。"""
         q_tokens = tokenize_mixed(query)
         if not q_tokens:
             return []
@@ -117,20 +171,34 @@ class KnowledgeRAG:
 
         doc_tokens_list: list[list[str]] = []
         df: Counter[str] = Counter()
+        parsed_vecs: list[list[float] | None] = []
+        has_any_vec = False
+
         for d in docs:
             toks = tokenize_mixed(f"{d['title']} {d['content']}")
             doc_tokens_list.append(toks)
             for unique_t in set(toks):
                 df[unique_t] += 1
+            vec = _parse_embedding(str(d.get("embedding") or ""))
+            parsed_vecs.append(vec)
+            if vec is not None:
+                has_any_vec = True
+
+        query_vec: list[float] | None = None
+        if has_any_vec and self._embedder is not None:
+            q_vecs = self._safe_embed([query])
+            if q_vecs:
+                query_vec = q_vecs[0]
 
         n_docs = len(docs)
         avgdl = sum(len(t) for t in doc_tokens_list) / max(1, n_docs)
         k1, b = 1.5, 0.75
         q_unique = list(dict.fromkeys(q_tokens))
 
-        scored: list[tuple[float, dict[str, Any]]] = []
-        for doc, toks in zip(docs, doc_tokens_list):
+        bm25_scores: list[float] = []
+        for toks in doc_tokens_list:
             if not toks:
+                bm25_scores.append(0.0)
                 continue
             tf = Counter(toks)
             dl = len(toks)
@@ -142,14 +210,31 @@ class KnowledgeRAG:
                 idf = math.log(1.0 + (n_docs - df[qt] + 0.5) / (df[qt] + 0.5))
                 denom = freq + k1 * (1.0 - b + b * dl / max(1.0, avgdl))
                 score += idf * (freq * (k1 + 1.0)) / denom
-            if score > 0:
+            bm25_scores.append(score)
+
+        max_bm25 = max(bm25_scores) if bm25_scores else 0.0
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for doc, b_score, d_vec in zip(docs, bm25_scores, parsed_vecs):
+            cos_sim = _cosine_similarity(query_vec, d_vec) if (query_vec and d_vec) else 0.0
+            if query_vec is not None and d_vec is not None:
+                norm_bm25 = (b_score / max_bm25) if max_bm25 > 1e-9 else 0.0
+                final_score = 0.65 * max(0.0, cos_sim) + 0.35 * norm_bm25
+                mode = "hybrid"
+            else:
+                final_score = b_score
+                mode = "bm25"
+
+            if final_score > 0:
                 citation = f"[{doc['title']} · 片段{doc['chunk_index']}]"
                 scored.append(
                     (
-                        score,
+                        final_score,
                         {
                             "citation": citation,
-                            "score": round(score, 3),
+                            "score": round(final_score, 3),
+                            "mode": mode,
+                            "bm25_score": round(b_score, 3),
+                            "vector_score": round(cos_sim, 3),
                             "source_type": doc["source_type"],
                             "source_id": doc["source_id"],
                             "title": doc["title"],
@@ -161,3 +246,23 @@ class KnowledgeRAG:
 
         scored.sort(key=lambda pair: pair[0], reverse=True)
         return [item for _, item in scored[: max(1, top_k)]]
+
+    def auto_retrieve(self, query: str, *, top_k: int = 3) -> list[dict[str, Any]]:
+        """供日常对话 Auto-RAG 静默预检索使用：带严格置信度阈值，过滤无关噪音。"""
+        clean = (query or "").strip()
+        if len(clean) < 6:
+            return []
+        stats = self.storage.get_knowledge_stats()
+        if stats.get("chunks", 0) == 0:
+            return []
+        candidates = self.search(clean, top_k=top_k)
+        filtered: list[dict[str, Any]] = []
+        for hit in candidates:
+            mode = hit.get("mode", "bm25")
+            if mode == "hybrid":
+                if float(hit.get("vector_score", 0.0)) >= 0.48 or float(hit.get("score", 0.0)) >= 0.55:
+                    filtered.append(hit)
+            else:
+                if float(hit.get("bm25_score", 0.0)) >= 2.2:
+                    filtered.append(hit)
+        return filtered

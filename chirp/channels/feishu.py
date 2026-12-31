@@ -14,6 +14,7 @@ import httpx
 from ..config import BotConfig
 from ..formatter import build_feishu_card
 from ..gemini_client import is_audio_filename, is_image_filename
+from ..group_decider import GROUP_MODE_LABELS, GroupChatDecider, detect_natural_mode_switch
 from ..storage import BotStorage
 from .base import BaseChannel, IncomingMessage, MessageCallback, OutboundMessage, RouterReply
 
@@ -198,6 +199,16 @@ class FeishuChannel(BaseChannel):
         )
         self._executor = ThreadPoolExecutor(max_workers=6, thread_name_prefix="feishu-worker")
         self._on_message: MessageCallback | None = None
+        self._member_sync_ts: dict[str, float] = {}
+        self.group_decider = GroupChatDecider(
+            default_mode=config.group_chat_mode,
+            smart_cooldown_seconds=config.group_chat_cooldown_seconds,
+            active_cooldown_seconds=config.group_chat_active_cooldown_seconds,
+        )
+
+    def set_group_judge(self, judge_fn: Any) -> None:
+        """注入快脑轻量群聊插话判别器，让免 @ 群聊判断是否值得自然搭话。"""
+        self.group_decider._llm_judge = judge_fn
 
     @property
     def enabled(self) -> bool:
@@ -646,7 +657,491 @@ class FeishuChannel(BaseChannel):
             any_ok = any_ok or ok
         return any_ok
 
-    # --- 极简卡片回复（无“思考中…”占位刷屏，处理完直接出最终结果） ---
+    def _resolve_sender_name(self, chat_id: str, open_id: str) -> str:
+        """优先查本地缓存与群成员 API 解析发言人真实姓名，彻底解决群聊“成员-xxxx”脸盲问题。"""
+        oid = (open_id or "").strip()
+        if not oid:
+            return "群成员"
+        cached = self.storage.get_known_user_name(oid)
+        if cached:
+            return cached
+        cid = (chat_id or "").strip()
+        if cid and self.enabled:
+            now = time.monotonic()
+            last_sync = self._member_sync_ts.get(cid, 0.0)
+            if now - last_sync >= 300.0:
+                self._member_sync_ts[cid] = now
+                try:
+                    self.list_group_members(cid)
+                    cached = self.storage.get_known_user_name(oid)
+                    if cached:
+                        return cached
+                except Exception:
+                    pass
+        return f"成员-{oid[-4:]}" if len(oid) >= 4 else "群成员"
+
+    # --- 飞书文件/图片上传回传、表情回应、原生多维表格/云文档 API（双轨自动降级） ---
+
+    @staticmethod
+    def _is_perm_error(code: Any, msg: str = "") -> bool:
+        c_str = str(code or "")
+        low = (msg or "").lower()
+        return (
+            c_str in ("99991672", "99991668", "99991663", "403")
+            or "permission" in low
+            or "scope" in low
+            or "no authority" in low
+            or "无权限" in msg
+            or "权限" in msg
+        )
+
+    @staticmethod
+    def _feishu_file_type(file_name: str) -> str:
+        ext = (file_name.rsplit(".", 1)[-1].lower() if "." in file_name else "")
+        mapping = {
+            "xls": "xls",
+            "xlsx": "xls",
+            "doc": "doc",
+            "docx": "doc",
+            "ppt": "ppt",
+            "pptx": "ppt",
+            "pdf": "pdf",
+            "opus": "opus",
+            "mp4": "mp4",
+        }
+        return mapping.get(ext, "stream")
+
+    def send_file_to_chat(
+        self,
+        receive_id: str,
+        raw_bytes: bytes,
+        file_name: str,
+        *,
+        receive_id_type: str = "chat_id",
+    ) -> dict[str, Any]:
+        """上传本地文件到飞书并发送到指定私聊/群聊（支持 .xlsx / .docx / .pdf / .csv 等）。"""
+        if not self.enabled:
+            return {"ok": False, "error": "飞书通道未启用"}
+        if not receive_id or not raw_bytes:
+            return {"ok": False, "error": "缺少接收目标或文件内容为空"}
+        try:
+            token = self._get_tenant_access_token()
+            if not token:
+                return {"ok": False, "error": "获取飞书访问凭证失败"}
+            up_resp = self._http.post(
+                "https://open.feishu.cn/open-apis/im/v1/files",
+                headers={"Authorization": f"Bearer {token}"},
+                data={"file_type": self._feishu_file_type(file_name), "file_name": file_name},
+                files={"file": (file_name, raw_bytes, "application/octet-stream")},
+                timeout=45.0,
+            )
+            up_body = up_resp.json() if up_resp.headers.get("content-type", "").startswith("application/json") else {}
+            if up_resp.status_code != 200 or up_body.get("code") != 0:
+                code = up_body.get("code", up_resp.status_code)
+                msg = str(up_body.get("msg") or up_resp.text[:160])
+                return {
+                    "ok": False,
+                    "permission_denied": self._is_perm_error(code, msg),
+                    "code": code,
+                    "error": f"上传飞书文件失败（{code}）：{msg}",
+                }
+            file_key = str((up_body.get("data") or {}).get("file_key") or "")
+            if not file_key:
+                return {"ok": False, "error": "飞书未返回 file_key"}
+
+            msg_resp = self._http.post(
+                "https://open.feishu.cn/open-apis/im/v1/messages",
+                params={"receive_id_type": receive_id_type},
+                headers={"Authorization": f"Bearer {token}"},
+                json={
+                    "receive_id": receive_id,
+                    "msg_type": "file",
+                    "content": json.dumps({"file_key": file_key}, ensure_ascii=False),
+                },
+                timeout=20.0,
+            )
+            msg_body = msg_resp.json() if msg_resp.headers.get("content-type", "").startswith("application/json") else {}
+            if msg_resp.status_code != 200 or msg_body.get("code") != 0:
+                code = msg_body.get("code", msg_resp.status_code)
+                msg = str(msg_body.get("msg") or msg_resp.text[:160])
+                return {
+                    "ok": False,
+                    "permission_denied": self._is_perm_error(code, msg),
+                    "code": code,
+                    "error": f"发送飞书文件消息失败（{code}）：{msg}",
+                }
+            mid = str((msg_body.get("data") or {}).get("message_id") or "")
+            if mid:
+                self.storage.record_bot_message_id(mid, receive_id)
+            return {"ok": True, "file_key": file_key, "message_id": mid, "file_name": file_name}
+        except Exception as exc:
+            logger.warning("飞书发送文件异常：%s", exc)
+            return {"ok": False, "error": str(exc)}
+
+    def send_image_to_chat(
+        self,
+        receive_id: str,
+        image_bytes: bytes,
+        *,
+        file_name: str = "chart.png",
+        receive_id_type: str = "chat_id",
+    ) -> dict[str, Any]:
+        """上传图片（如图表 PNG）到飞书并发送到指定私聊/群聊。"""
+        if not self.enabled:
+            return {"ok": False, "error": "飞书通道未启用"}
+        if not receive_id or not image_bytes:
+            return {"ok": False, "error": "缺少接收目标或图片内容为空"}
+        try:
+            token = self._get_tenant_access_token()
+            if not token:
+                return {"ok": False, "error": "获取飞书访问凭证失败"}
+            up_resp = self._http.post(
+                "https://open.feishu.cn/open-apis/im/v1/images",
+                headers={"Authorization": f"Bearer {token}"},
+                data={"image_type": "message"},
+                files={"image": (file_name, image_bytes, "image/png")},
+                timeout=30.0,
+            )
+            up_body = up_resp.json() if up_resp.headers.get("content-type", "").startswith("application/json") else {}
+            if up_resp.status_code != 200 or up_body.get("code") != 0:
+                code = up_body.get("code", up_resp.status_code)
+                msg = str(up_body.get("msg") or up_resp.text[:160])
+                return {
+                    "ok": False,
+                    "permission_denied": self._is_perm_error(code, msg),
+                    "code": code,
+                    "error": f"上传飞书图片失败（{code}）：{msg}",
+                }
+            image_key = str((up_body.get("data") or {}).get("image_key") or "")
+            if not image_key:
+                return {"ok": False, "error": "飞书未返回 image_key"}
+
+            msg_resp = self._http.post(
+                "https://open.feishu.cn/open-apis/im/v1/messages",
+                params={"receive_id_type": receive_id_type},
+                headers={"Authorization": f"Bearer {token}"},
+                json={
+                    "receive_id": receive_id,
+                    "msg_type": "image",
+                    "content": json.dumps({"image_key": image_key}, ensure_ascii=False),
+                },
+                timeout=20.0,
+            )
+            msg_body = msg_resp.json() if msg_resp.headers.get("content-type", "").startswith("application/json") else {}
+            if msg_resp.status_code != 200 or msg_body.get("code") != 0:
+                code = msg_body.get("code", msg_resp.status_code)
+                msg = str(msg_body.get("msg") or msg_resp.text[:160])
+                return {
+                    "ok": False,
+                    "permission_denied": self._is_perm_error(code, msg),
+                    "code": code,
+                    "error": f"发送飞书图片消息失败（{code}）：{msg}",
+                }
+            mid = str((msg_body.get("data") or {}).get("message_id") or "")
+            if mid:
+                self.storage.record_bot_message_id(mid, receive_id)
+            return {"ok": True, "image_key": image_key, "message_id": mid}
+        except Exception as exc:
+            logger.warning("飞书发送图片异常：%s", exc)
+            return {"ok": False, "error": str(exc)}
+
+    def add_reaction(self, message_id: str, emoji_type: str = "THUMBSUP") -> bool:
+        """给飞书消息点一个表情回应（无权限或失败时静默返回 False，绝不打扰用户）。"""
+        if not self.enabled or not message_id:
+            return False
+        try:
+            token = self._get_tenant_access_token()
+            if not token:
+                return False
+            resp = self._http.post(
+                f"https://open.feishu.cn/open-apis/im/v1/messages/{message_id}/reactions",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"reaction_type": {"emoji_type": emoji_type}},
+                timeout=10.0,
+            )
+            if resp.status_code == 200 and resp.json().get("code") == 0:
+                return True
+            return False
+        except Exception:
+            return False
+
+    def create_bitable_app(
+        self,
+        name: str,
+        headers: list[str],
+        rows: list[list[Any]],
+        *,
+        table_name: str = "数据表",
+    ) -> dict[str, Any]:
+        """尝试调用飞书原生多维表格 API 建表并灌入记录；无权限时返回 permission_denied=True 供降级。"""
+        if not self.enabled:
+            return {"ok": False, "permission_denied": False, "error": "飞书通道未启用"}
+        try:
+            token = self._get_tenant_access_token()
+            if not token:
+                return {"ok": False, "error": "获取飞书访问凭证失败"}
+            auth_headers = {"Authorization": f"Bearer {token}"}
+
+            app_resp = self._http.post(
+                "https://open.feishu.cn/open-apis/bitable/v1/apps",
+                headers=auth_headers,
+                json={"name": name[:80]},
+                timeout=20.0,
+            )
+            app_body = app_resp.json() if app_resp.headers.get("content-type", "").startswith("application/json") else {}
+            if app_resp.status_code != 200 or app_body.get("code") != 0:
+                code = app_body.get("code", app_resp.status_code)
+                msg = str(app_body.get("msg") or app_resp.text[:160])
+                return {
+                    "ok": False,
+                    "permission_denied": self._is_perm_error(code, msg),
+                    "code": code,
+                    "error": f"多维表格 API 返回 {code}：{msg}",
+                }
+
+            app_info = (app_body.get("data") or {}).get("app") or {}
+            app_token = str(app_info.get("app_token") or "")
+            app_url = str(app_info.get("url") or "")
+            if not app_token:
+                return {"ok": False, "error": "飞书多维表格创建未返回 app_token"}
+
+            # 创建带自定义字段的数据表
+            clean_headers = [str(h).strip()[:40] or f"字段{i + 1}" for i, h in enumerate(headers[:20])]
+            if not clean_headers:
+                clean_headers = ["名称", "内容", "状态"]
+            fields_payload = [{"field_name": h, "type": 1} for h in clean_headers]
+            tbl_resp = self._http.post(
+                f"https://open.feishu.cn/open-apis/bitable/v1/apps/{app_token}/tables",
+                headers=auth_headers,
+                json={"table": {"name": table_name[:40], "default_view_name": "表格视图", "fields": fields_payload}},
+                timeout=20.0,
+            )
+            tbl_body = tbl_resp.json() if tbl_resp.status_code == 200 else {}
+            table_id = str((tbl_body.get("data") or {}).get("table_id") or "")
+
+            inserted = 0
+            if table_id and rows:
+                records = []
+                for r in rows[:100]:
+                    rec_fields = {}
+                    for idx, h in enumerate(clean_headers):
+                        val = r[idx] if idx < len(r) and r[idx] is not None else ""
+                        rec_fields[h] = str(val)
+                    records.append({"fields": rec_fields})
+                rec_resp = self._http.post(
+                    f"https://open.feishu.cn/open-apis/bitable/v1/apps/{app_token}/tables/{table_id}/records/batch_create",
+                    headers=auth_headers,
+                    json={"records": records},
+                    timeout=25.0,
+                )
+                if rec_resp.status_code == 200 and rec_resp.json().get("code") == 0:
+                    inserted = len(records)
+
+            return {
+                "ok": True,
+                "app_token": app_token,
+                "table_id": table_id,
+                "url": app_url,
+                "inserted_rows": inserted,
+            }
+        except Exception as exc:
+            logger.warning("调用飞书多维表格 API 异常：%s", exc)
+            return {"ok": False, "error": str(exc)}
+
+    def create_docx_document(self, title: str, markdown_body: str) -> dict[str, Any]:
+        """尝试调用飞书原生云文档 API 建文档并写入内容；无权限时返回 permission_denied=True 供降级。"""
+        if not self.enabled:
+            return {"ok": False, "permission_denied": False, "error": "飞书通道未启用"}
+        try:
+            token = self._get_tenant_access_token()
+            if not token:
+                return {"ok": False, "error": "获取飞书访问凭证失败"}
+            auth_headers = {"Authorization": f"Bearer {token}"}
+
+            doc_resp = self._http.post(
+                "https://open.feishu.cn/open-apis/docx/v1/documents",
+                headers=auth_headers,
+                json={"title": title[:80]},
+                timeout=20.0,
+            )
+            doc_body = doc_resp.json() if doc_resp.headers.get("content-type", "").startswith("application/json") else {}
+            if doc_resp.status_code != 200 or doc_body.get("code") != 0:
+                code = doc_body.get("code", doc_resp.status_code)
+                msg = str(doc_body.get("msg") or doc_resp.text[:160])
+                return {
+                    "ok": False,
+                    "permission_denied": self._is_perm_error(code, msg),
+                    "code": code,
+                    "error": f"云文档 API 返回 {code}：{msg}",
+                }
+
+            doc_info = (doc_body.get("data") or {}).get("document") or {}
+            doc_id = str(doc_info.get("document_id") or "")
+            if not doc_id:
+                return {"ok": False, "error": "飞书云文档创建未返回 document_id"}
+
+            blocks: list[dict[str, Any]] = []
+            for raw_line in (markdown_body or "").splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                clean = line.lstrip("#-•* ").strip()
+                if not clean:
+                    continue
+                blocks.append(
+                    {
+                        "block_type": 2,
+                        "text": {"elements": [{"text_run": {"content": clean[:1200]}}]},
+                    }
+                )
+            if blocks:
+                self._http.post(
+                    f"https://open.feishu.cn/open-apis/docx/v1/documents/{doc_id}/blocks/{doc_id}/children",
+                    headers=auth_headers,
+                    json={"children": blocks[:50], "index": 0},
+                    timeout=20.0,
+                )
+            return {
+                "ok": True,
+                "document_id": doc_id,
+                "url": f"https://feishu.cn/docx/{doc_id}",
+            }
+        except Exception as exc:
+            logger.warning("调用飞书云文档 API 异常：%s", exc)
+            return {"ok": False, "error": str(exc)}
+
+    def probe_capabilities(self) -> dict[str, Any]:
+        """安全探测当前飞书应用实际具备的权限能力（供 /体检 一键排查）。"""
+        report: dict[str, Any] = {
+            "feishu_enabled": self.enabled,
+            "connected": self.connected,
+            "bot_name": self._bot_name,
+            "bot_open_id": self._bot_open_id or "未获取",
+            "checks": [],
+        }
+        if not self.enabled:
+            report["checks"].append(("基础连接", False, "飞书未配置 App ID / App Secret"))
+            return report
+
+        try:
+            token = self._get_tenant_access_token()
+            report["checks"].append(("身份凭证（tenant_access_token）", bool(token), "正常" if token else "获取失败"))
+            if not token:
+                return report
+            auth = {"Authorization": f"Bearer {token}"}
+
+            # 1. 群列表
+            r_chats = self._http.get("https://open.feishu.cn/open-apis/im/v1/chats", params={"page_size": 10}, headers=auth, timeout=10.0)
+            b_chats = r_chats.json() if r_chats.status_code == 200 else {}
+            ok_chats = r_chats.status_code == 200 and b_chats.get("code") == 0
+            cnt_chats = len((b_chats.get("data") or {}).get("items") or []) if ok_chats else 0
+            report["checks"].append(("读取所在群列表（im:chat）", ok_chats, f"已加入 {cnt_chats} 个群" if ok_chats else f"code={b_chats.get('code', r_chats.status_code)}"))
+
+            # 2. 文件上传能力（上传极小测试字节探测权限）
+            r_file = self._http.post(
+                "https://open.feishu.cn/open-apis/im/v1/files",
+                headers=auth,
+                data={"file_type": "stream", "file_name": "chirp_probe.txt"},
+                files={"file": ("chirp_probe.txt", b"ok", "text/plain")},
+                timeout=10.0,
+            )
+            b_file = r_file.json() if r_file.headers.get("content-type", "").startswith("application/json") else {}
+            ok_file = r_file.status_code == 200 and b_file.get("code") == 0
+            report["checks"].append(
+                (
+                    "上传并回传文件（.xlsx/.docx/PDF）",
+                    ok_file,
+                    "已开通（可直接发成品文件到飞书）" if ok_file else f"未开通（code={b_file.get('code', r_file.status_code)}，将自动落盘本机并附表格预览）",
+                )
+            )
+
+            # 3. 本地已收到的群聊消息缓存量（间接判断免 @ 群消息推送）
+            groups = self.storage.list_known_groups()
+            total_gmsgs = sum(len(self.storage.get_group_messages(g["chat_id"], limit=50)) for g in groups[:5])
+            report["checks"].append(
+                (
+                    "免 @ 群聊消息接收状态",
+                    total_gmsgs > 0,
+                    f"已累计捕获 {total_gmsgs} 条群聊记录（可免 @ 参与聊天）"
+                    if total_gmsgs > 0
+                    else "暂未收到未 @ 群消息（在群里发一句普通消息后如仍为 0，说明应用后台未开 im:message.group_msg）",
+                )
+            )
+        except Exception as exc:
+            report["checks"].append(("探测异常", False, str(exc)))
+        return report
+
+    # --- 原生纯文本回复（私聊去引用灰条直发 + 群聊自然回复）与结构化卡片回复 ---
+
+    def _send_direct_text(self, chat_id: str, text: str) -> str | None:
+        """私聊直接向 chat_id 发纯文本（去掉每条都带「回复 xxx：...」的机械引用灰条）。"""
+        clean = (text or "").strip()
+        if not clean or not chat_id:
+            return None
+        if len(clean) > 3800:
+            return None
+        from lark_oapi.api.im.v1 import (  # type: ignore
+            CreateMessageRequest,
+            CreateMessageRequestBody,
+        )
+
+        client = self._ensure_api_client()
+        req = (
+            CreateMessageRequest.builder()
+            .receive_id_type("chat_id")
+            .request_body(
+                CreateMessageRequestBody.builder()
+                .receive_id(chat_id)
+                .msg_type("text")
+                .content(json.dumps({"text": clean}, ensure_ascii=False))
+                .build()
+            )
+            .build()
+        )
+        resp = client.im.v1.message.create(req)
+        if resp.success():
+            data = getattr(resp, "data", None)
+            mid = str(getattr(data, "message_id", "") or "") or None
+            if mid:
+                self.storage.record_bot_message_id(mid, chat_id)
+            return mid
+        logger.debug("飞书私聊直发纯文本失败，回退 reply：code=%s msg=%s", resp.code, resp.msg)
+        return None
+
+    def _reply_text(self, message_id: str, text: str) -> str | None:
+        """发送飞书原生纯文本回复，像真人私聊/群聊一样自然，无蓝色标题壳与底部页脚。"""
+        clean = (text or "").strip()
+        if not clean:
+            return None
+        # 超长文本（>3800 字）自动回退卡片，防止飞书纯文本接口超限
+        if len(clean) > 3800:
+            return self._reply_card(message_id, self._bot_name, clean, template="blue")
+        from lark_oapi.api.im.v1 import (  # type: ignore
+            ReplyMessageRequest,
+            ReplyMessageRequestBody,
+        )
+
+        client = self._ensure_api_client()
+        req = (
+            ReplyMessageRequest.builder()
+            .message_id(message_id)
+            .request_body(
+                ReplyMessageRequestBody.builder()
+                .msg_type("text")
+                .content(json.dumps({"text": clean}, ensure_ascii=False))
+                .build()
+            )
+            .build()
+        )
+        resp = client.im.v1.message.reply(req)
+        if resp.success():
+            data = getattr(resp, "data", None)
+            mid = str(getattr(data, "message_id", "") or "") or None
+            if mid:
+                self.storage.record_bot_message_id(mid)
+            return mid
+        logger.warning("飞书纯文本回复失败，回退卡片：code=%s msg=%s", resp.code, resp.msg)
+        return self._reply_card(message_id, self._bot_name, clean, template="blue")
 
     def _reply_card(
         self,
@@ -692,21 +1187,32 @@ class FeishuChannel(BaseChannel):
         try:
             if self._on_message is None:
                 return
-            stripped = incoming.text.lstrip("\ufeff").strip()
             reply: RouterReply = self._on_message(incoming)
-            final_title = self._bot_name if reply.title == "小鸡" else reply.title
-            footer = (
-                f"{self._bot_name} · {self.config.active_model_label} · 发 /帮助 看全部功能"
-                if not stripped.startswith(("/", "／"))
-                else None
-            )
-            self._reply_card(
-                message_id,
-                title=final_title,
-                markdown_body=reply.content,
-                template=reply.card_template,
-                footer_note=footer,
-            )
+            sent_mid: str | None = None
+            if not getattr(reply, "as_card", True) and self.config.feishu_plain_text_chat:
+                # 私聊直接发纯文本（去掉每条都带「回复 xxx：...」的机械引用框）；群聊或无 chat_id 走 reply
+                if incoming.chat_type != "group" and incoming.chat_id:
+                    sent_mid = self._send_direct_text(incoming.chat_id, reply.content)
+                    if not sent_mid:
+                        sent_mid = self._reply_text(message_id, reply.content)
+                else:
+                    sent_mid = self._reply_text(message_id, reply.content)
+            else:
+                final_title = self._bot_name if reply.title == "小鸡" else reply.title
+                sent_mid = self._reply_card(
+                    message_id,
+                    title=final_title,
+                    markdown_body=reply.content,
+                    template=reply.card_template,
+                    footer_note=None,
+                )
+
+            if sent_mid:
+                self.storage.record_bot_message_id(sent_mid, incoming.chat_id)
+            if incoming.chat_type == "group" and incoming.chat_id and reply.content.strip():
+                # 同步把小鸡自己在群里说的话记入群上下文，防止下一轮群聊失忆
+                self.storage.append_group_message(incoming.chat_id, self._bot_name, reply.content.strip()[:300])
+                self.group_decider.record_bot_reply(incoming.chat_id, proactive=bool(incoming.proactive))
         except Exception as exc:
             logger.exception("处理飞书消息异常：%s", exc)
             try:
@@ -760,7 +1266,8 @@ class FeishuChannel(BaseChannel):
             self.storage.mark_event(dedup_key, category="feishu_incoming")
 
             mentions = getattr(message, "mentions", None) or []
-            sender_label = f"成员-{open_id[-4:]}" if len(open_id) >= 4 else "群成员"
+            parent_id = str(getattr(message, "parent_id", "") or "")
+            sender_label = self._resolve_sender_name(chat_id, open_id) if chat_type == "group" else ""
             cleaned_text = ""
             mentioned_users: list[dict[str, str]] = []
             if msg_type == "text":
@@ -772,15 +1279,60 @@ class FeishuChannel(BaseChannel):
                 # 自动缓存消息里提及过的任何群友，后续无需额外权限也能精准高亮 @他们
                 for u in mentioned_users:
                     self.storage.upsert_known_user(u["open_id"], u["name"])
+            elif msg_type == "post" and chat_type == "group":
+                post_info = parse_feishu_post_content(
+                    str(getattr(message, "content", "") or ""),
+                    bot_open_id=self._bot_open_id,
+                )
+                cleaned_text = str(post_info.get("text") or post_info.get("title") or "").strip()
 
+            proactive_group_reply = False
             if chat_type == "group":
                 if chat_id:
                     self.storage.upsert_known_group(chat_id)
-                if msg_type == "text" and cleaned_text and not cleaned_text.startswith(("/总结", "／总结")):
+                if cleaned_text and not cleaned_text.startswith(("/总结", "／总结")):
                     self.storage.append_group_message(chat_id, sender_label, cleaned_text)
 
-                if not is_bot_mentioned(mentions, self._bot_open_id):
+                mentioned_bot = is_bot_mentioned(mentions, self._bot_open_id)
+                is_reply_to_bot = self.storage.is_bot_message_id(parent_id)
+                mentioned_others_only = bool(mentioned_users) and not mentioned_bot
+
+                # 群里口语一句话切档（如“小鸡安静点 / 小鸡活跃点”）
+                nat_mode = detect_natural_mode_switch(cleaned_text, bot_name=self._bot_name)
+                if nat_mode and chat_id:
+                    self.storage.set_group_mode(chat_id, nat_mode)
+                    label = GROUP_MODE_LABELS.get(nat_mode, nat_mode)
+                    ack = (
+                        "行，我先潜水不插嘴，有事直接 @ 我或叫我名字就行。"
+                        if nat_mode == "mention_only"
+                        else f"收到，本群已切到「{label}」。"
+                    )
+                    self._executor.submit(self._reply_text, message_id, ack)
                     return
+
+                # 群里未 @ 且发送的是非文本/无正文附件消息，安静不打扰
+                if not cleaned_text and not mentioned_bot:
+                    return
+
+                group_mode = self.storage.get_group_mode(chat_id, default=self.config.group_chat_mode)
+                recent_group_msgs = self.storage.get_group_messages(chat_id, limit=8) if chat_id else []
+                decision = self.group_decider.decide(
+                    chat_id=chat_id,
+                    text=cleaned_text,
+                    sender_name=sender_label,
+                    mode=group_mode,
+                    bot_name=self._bot_name,
+                    is_mentioned=mentioned_bot,
+                    is_reply_to_bot=is_reply_to_bot,
+                    mentioned_others_only=mentioned_others_only,
+                    recent_messages=recent_group_msgs,
+                )
+                if decision.action == "ignore":
+                    return
+                if decision.action == "react":
+                    self._executor.submit(self.add_reaction, message_id, decision.emoji or "THUMBSUP")
+                    return
+                proactive_group_reply = bool(decision.proactive)
             else:
                 if self.config.feishu_allowed_open_ids and open_id not in self.config.feishu_allowed_open_ids:
                     logger.warning("拦截非白名单私聊用户 open_id=%s", open_id)
@@ -867,15 +1419,9 @@ class FeishuChannel(BaseChannel):
                                 self._executor.submit(self._process_incoming_async, message_id, auto_msg)
                                 return
                             self._executor.submit(
-                                self._reply_card,
+                                self._reply_text,
                                 message_id,
-                                f"已收到文件：{fname}",
-                                (
-                                    f"已暂存文件 **`{fname}`**（支持 PDF / Word / Excel / TXT / MD / CSV）：\n\n"
-                                    "- 发送 **`/读文件 [提问]`** 或直接说 *“帮我总结这个文件”* → 提炼核心要点、图表与行动项；\n"
-                                    "- 发送 **`/转发`** 或说 *“转到群里”* → 原样转发到群。"
-                                ),
-                                "green",
+                                f"收到《{fname}》了，要我直接总结、查里面某项数据，还是转到哪个群？直接说就行。",
                             )
                             return
 
@@ -913,15 +1459,9 @@ class FeishuChannel(BaseChannel):
                                 self._executor.submit(self._process_incoming_async, message_id, auto_msg)
                                 return
                             self._executor.submit(
-                                self._reply_card,
+                                self._reply_text,
                                 message_id,
-                                "已收到图片",
-                                (
-                                    "已暂存这张 **图片**：\n\n"
-                                    "- 发送 **`/看图 [提问]`** 或直接问我（如 *“提取图里文字”* / *“解释报错”*）→ 多模态识图；\n"
-                                    "- 发送 **`/转发 [群名]`** 或说 *“转到群里”* → 原样转发图片到群。"
-                                ),
-                                "green",
+                                "收到图片了，想让我提取文字、解释内容还是转到群里？直接告诉我。",
                             )
                             return
 
@@ -975,15 +1515,9 @@ class FeishuChannel(BaseChannel):
                                 self._executor.submit(self._process_incoming_async, message_id, auto_msg)
                                 return
                         self._executor.submit(
-                            self._reply_card,
+                            self._reply_text,
                             message_id,
-                            "已收到图片",
-                            (
-                                "已暂存这张 **图片**：\n\n"
-                                "- 发送 **`/看图 [提问]`** 或直接问我（如 *“提取图里文字”* / *“解释报错”*）→ 千问 VL / Gemini 多模态识图；\n"
-                                "- 发送 **`/转发 [群名]`** 或说 *“转到群里”* → 原样转发图片到群。"
-                            ),
-                            "green",
+                            "收到图片了，想让我提取文字、分析画面还是转到群里？直接说就行。",
                         )
                         return
 
@@ -1085,15 +1619,9 @@ class FeishuChannel(BaseChannel):
                                 )
                                 return
                         self._executor.submit(
-                            self._reply_card,
+                            self._reply_text,
                             message_id,
-                            f"已收到文件：{file_name}",
-                            (
-                                f"已暂存文件 **`{file_name}`**（PDF 支持 Gemini 原图/扫描件直读，另支持 Word / Excel / TXT / MD / CSV）：\n\n"
-                                "- 发送 **`/读文件 [提问]`** 或说 *“帮我总结这个文件”* → 提炼核心要点、图表与行动项；\n"
-                                "- 发送 **`/转发`** 或说 *“转到群里”* → 原样转发该文件到群。"
-                            ),
-                            "green",
+                            f"收到《{file_name}》了，直接告诉我你想看什么、要不要总结，或者转到哪个群。",
                         )
                         return
 
@@ -1111,14 +1639,17 @@ class FeishuChannel(BaseChannel):
                     )
                     return
 
-                self._executor.submit(
-                    self._reply_card,
-                    message_id,
-                    self._bot_name,
-                    "群内当前仅支持文本消息与快捷指令；如需原样转发动态/图片到群，请先在私聊发给我再说“转到群里”。",
-                    "orange",
-                )
-                return
+                if msg_type == "post" and cleaned_text:
+                    pass
+                else:
+                    self._executor.submit(
+                        self._reply_card,
+                        message_id,
+                        self._bot_name,
+                        "群内当前仅支持文本消息与快捷指令；如需原样转发动态/图片到群，请先在私聊发给我再说“转到群里”。",
+                        "orange",
+                    )
+                    return
 
             incoming = IncomingMessage(
                 session_id=session_id,
@@ -1128,6 +1659,7 @@ class FeishuChannel(BaseChannel):
                 chat_id=chat_id,
                 chat_type=chat_type or "p2p",
                 channel="feishu",
+                proactive=proactive_group_reply,
             )
             logger.info("收到飞书消息（open_id=%s, chat_type=%s）：%s", open_id, chat_type, cleaned_text[:80])
             self._executor.submit(self._process_incoming_async, message_id, incoming)

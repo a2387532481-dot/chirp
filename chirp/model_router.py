@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 # --- 去 AI 味风格护栏预设（彻底治理 DeepSeek / 通用模型口癖） ---
 
 STYLE_LABELS: dict[str, str] = {
-    "concise": "极简直给（去口癖默认）",
+    "concise": "自然直给（去 AI 味默认）",
     "workplace": "职场专业（温和推进）",
     "sharp": "犀利务实（直击本质）",
     "friend": "轻松搭档（自然口语）",
@@ -29,6 +29,7 @@ STYLE_LABELS: dict[str, str] = {
 STYLE_ALIASES: dict[str, str] = {
     "concise": "concise",
     "极简": "concise",
+    "自然": "concise",
     "去口癖": "concise",
     "简洁": "concise",
     "workplace": "workplace",
@@ -45,17 +46,17 @@ STYLE_ALIASES: dict[str, str] = {
     "闲聊": "friend",
 }
 
-ANTI_CLICHE_GUARD = """【去 AI 味表达红线（必须严格遵守）】
-- 严禁以“好的！”“没问题！”“当然可以！”“很高兴为你解答！”等客套废话开头，直接进入答案或结论。
-- 严禁使用“值得注意的是”“需要指出的是”“综上所述”“总而言之”“总的来说”“不难看出”“希望以上建议对你有帮助”“如果还有其他问题随时告诉我”等 AI 套话与结尾客套。
-- 严禁复述用户刚刚问过的问题，不要为了显得完整而硬凑 1/2/3/4/5 条空洞分点。
-- 多用短句、具体动词和明确结论；不确定就直接说不确定，不要打圆场。"""
+ANTI_CLICHE_GUARD = """【去 AI 味表达红线（彻底反客服腔，必须严格遵守）】
+- 你不是待命客服，是跟对方混熟了的聪明活人搭子：绝对禁止“好的！”“没问题！”“当然可以！”“很高兴为你解答！”等客服开头，也绝对禁止“今天想干点啥”“有什么要办的”“有什么要处理的直接说”“还有什么可以帮你”“还是就想聊两句”“随时告诉我”这类机械追问收尾！
+- 禁用“值得注意的是”“需要指出的是”“不难发现”“综上所述”“总而言之”“赋能”“抓手”等高频 AI 习语，禁用“首先/其次/再次/最后”机械串联和“不是 X，而是 Y”假对比。
+- 闲聊时直接接住情绪、聊人话、敢轻度调侃接梗，不要每句话都往“帮你办事”上硬拽；干正事时直接动手调工具交成品，少说废话、直接给判断和结果。
+- 拒绝复述用户刚问过的问题，不要硬凑 1/2/3/4/5 空洞分点；不知道或没查到就直说，绝不装懂胡编。"""
 
 STYLE_PROMPTS: dict[str, str] = {
-    "concise": f"{ANTI_CLICHE_GUARD}\n风格要求：结论先行、克制留白、能三行说完绝不写一段。",
-    "workplace": f"{ANTI_CLICHE_GUARD}\n风格要求：职场专业沟通口吻，结构清晰、目标与行动项明确、语气礼貌克制，输出内容可直接发飞书给同事或领导。",
-    "sharp": f"{ANTI_CLICHE_GUARD}\n风格要求：资深产品/架构师视角，先给明确判断，直指方案盲区与潜在风险，再给可执行替代路线，拒绝和稀泥。",
-    "friend": f"{ANTI_CLICHE_GUARD}\n风格要求：像靠谱又幽默的老朋友聊天，自然短句、偶尔轻接梗，不端着、不说教。",
+    "concise": f"{ANTI_CLICHE_GUARD}\n风格要求：像聪明又松弛的熟人搭子，闲聊轻松自然会接梗、有自己态度，干正事利落高效先交成品再短句补充。",
+    "workplace": f"{ANTI_CLICHE_GUARD}\n风格要求：职场专业沟通口吻，结构清晰、目标与行动项明确、语气克制利落，输出内容可直接发飞书给同事或领导。",
+    "sharp": f"{ANTI_CLICHE_GUARD}\n风格要求：毒舌但靠谱的资深产品/运营搭子，先给鲜明判断，直指方案盲区与坑点，再给可落地替代路线，拒绝和稀泥。",
+    "friend": f"{ANTI_CLICHE_GUARD}\n风格要求：彻底松弛的老朋友聊天口吻，短句、会接梗开玩笑、有情绪共鸣，绝不端着、不说教。",
 }
 
 
@@ -130,20 +131,30 @@ class OpenAICompatClient:
                 )
             return self._pooled_http
 
-    def _provider_endpoint(self, provider: str, *, vision: bool = False) -> tuple[str, str, str]:
+    def _provider_endpoint(
+        self,
+        provider: str,
+        *,
+        vision: bool = False,
+        reasoning: bool = False,
+        model_override: str | None = None,
+    ) -> tuple[str, str, str]:
         p = provider.strip().lower()
         if p == "deepseek":
-            return (
-                self.config.deepseek_api_base,
-                self.config.deepseek_api_key,
-                self.config.deepseek_model,
+            model = model_override or (
+                self.config.deepseek_reasoning_model if reasoning else self.config.deepseek_model
             )
+            return (self.config.deepseek_api_base, self.config.deepseek_api_key, model)
         if p == "qwen":
-            return (
-                self.config.qwen_api_base,
-                self.config.qwen_api_key,
-                self.config.qwen_vl_model if vision else self.config.qwen_model,
-            )
+            if model_override:
+                model = model_override
+            elif vision:
+                model = self.config.qwen_vl_model
+            elif reasoning:
+                model = self.config.qwen_reasoning_model
+            else:
+                model = self.config.qwen_model
+            return (self.config.qwen_api_base, self.config.qwen_api_key, model)
         raise ValueError(f"不支持的 OpenAI 兼容通道：{provider}")
 
     def chat_once(
@@ -154,10 +165,18 @@ class OpenAICompatClient:
         tools: list[dict[str, Any]] | None = None,
         stream: bool = False,
         vision: bool = False,
-        temperature: float = 0.5,
+        reasoning: bool = False,
+        enable_search: bool = False,
+        model_override: str | None = None,
+        temperature: float = 0.65,
         on_stream_update: StreamUpdateCallback | None = None,
     ) -> OpenAICallResult:
-        base_url, api_key, model = self._provider_endpoint(provider, vision=vision)
+        base_url, api_key, model = self._provider_endpoint(
+            provider,
+            vision=vision,
+            reasoning=reasoning,
+            model_override=model_override,
+        )
         if not api_key:
             raise ValueError(f"{provider} 尚未配置 API Key。")
 
@@ -169,8 +188,12 @@ class OpenAICompatClient:
         payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
-            "temperature": temperature,
         }
+        # deepseek-reasoner 忽略或拒绝 temperature 参数，其余模型正常透传
+        if not (provider.strip().lower() == "deepseek" and "reasoner" in model.lower()):
+            payload["temperature"] = temperature
+        if provider.strip().lower() == "qwen" and enable_search:
+            payload["enable_search"] = True
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
@@ -262,6 +285,66 @@ class OpenAICompatClient:
         if last_exc is not None:
             raise last_exc
         return OpenAICallResult(provider=provider, model=model)
+
+    def embed_texts(self, texts: list[str], *, provider: str = "qwen") -> list[list[float]]:
+        """调用阿里云百炼（DashScope）兼容 /embeddings 接口生成语义向量，失败返回空列表。"""
+        clean = [str(t or "").strip()[:1800] for t in texts if str(t or "").strip()]
+        if not clean:
+            return []
+        if provider.strip().lower() != "qwen" or not self.config.qwen_ready:
+            return []
+        url = f"{self.config.qwen_api_base.rstrip('/')}/embeddings"
+        headers = {
+            "Authorization": f"Bearer {self.config.qwen_api_key}",
+            "Content-Type": "application/json",
+        }
+        # 百炼单批上限 10 条，分批请求确保稳定
+        vectors: list[list[float]] = []
+        client = self._get_client()
+        try:
+            for idx in range(0, len(clean), 10):
+                batch = clean[idx : idx + 10]
+                resp = client.post(
+                    url,
+                    headers=headers,
+                    json={"model": self.config.qwen_embedding_model, "input": batch},
+                    timeout=15.0,
+                )
+                resp.raise_for_status()
+                data = resp.json().get("data") or []
+                data_sorted = sorted(data, key=lambda item: int(item.get("index", 0)))
+                for item in data_sorted:
+                    emb = item.get("embedding")
+                    if isinstance(emb, list) and emb:
+                        vectors.append([float(x) for x in emb])
+            return vectors if len(vectors) == len(clean) else []
+        except Exception as exc:
+            logger.debug("向量化请求失败，自动回退 BM25 检索：%s", exc)
+            return []
+
+    def search_via_qwen(self, query: str) -> str:
+        """通过阿里云百炼原生 enable_search=True 执行国内直连稳定联网检索。"""
+        if not self.config.qwen_ready or not self.config.qwen_enable_search:
+            return ""
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "你是一个精准的实时联网信息检索助手。请基于最新网络搜索结果，用简洁客观的中文列出 3~6 条高价值核心事实、"
+                    "关键日期/数据与参考来源（如网页名或链接），严禁编造未经检索证实的信息。"
+                ),
+            },
+            {"role": "user", "content": f"请联网检索以下问题的最新准确信息：{query}"},
+        ]
+        res = self.chat_once(
+            "qwen",
+            messages,
+            tools=None,
+            stream=False,
+            enable_search=True,
+            temperature=0.2,
+        )
+        return res.content.strip()
 
     def analyze_image(
         self,

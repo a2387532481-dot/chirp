@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chirp"
-version = "2.0.1"
+version = "2.2.0"
 description = "小鸡 · CHIRP — 多模型自适应路由（DeepSeek/千问/Gemini）、可插拔 Skills、轻量 RAG 与可观测性飞书桌面智能助手"
 readme = "README.md"
 requires-python = ">=3.10"

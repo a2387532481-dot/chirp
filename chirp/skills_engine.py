@@ -118,20 +118,19 @@ class SkillsEngine:
         return spec
 
     def match_for_input(self, user_text: str, *, max_skills: int = 2) -> list[SkillSpec]:
-        """根据用户输入按需激活匹配的技能（降低无关 Prompt Token 消耗）。"""
+        """根据用户输入按需激活匹配的技能（always_on 常驻技能不挤占按需触发名额）。"""
         text_low = (user_text or "").lower()
-        matched: list[SkillSpec] = []
+        always_matched: list[SkillSpec] = []
+        trigger_matched: list[SkillSpec] = []
         for spec in self._skills.values():
             if not spec.enabled:
                 continue
             if spec.always_on:
-                matched.append(spec)
+                always_matched.append(spec)
                 continue
-            if any(t.lower() in text_low for t in spec.triggers):
-                matched.append(spec)
-            if len(matched) >= max_skills:
-                break
-        return matched
+            if len(trigger_matched) < max_skills and any(t.lower() in text_low for t in spec.triggers):
+                trigger_matched.append(spec)
+        return always_matched + trigger_matched
 
     def build_prompt_block(self, user_text: str) -> str:
         active = self.match_for_input(user_text)

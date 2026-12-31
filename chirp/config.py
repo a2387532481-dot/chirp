@@ -21,6 +21,28 @@ PROJECT_ROOT = get_app_root()
 VALID_THINKING_LEVELS = {"", "minimal", "low", "medium", "high", "xhigh"}
 VALID_PROVIDERS = {"auto", "deepseek", "qwen", "gemini"}
 VALID_STYLES = {"concise", "workplace", "sharp", "friend"}
+VALID_GROUP_CHAT_MODES = {"smart", "active", "mention_only"}
+
+
+def _default_workspace_roots() -> list[Path]:
+    roots: list[Path] = []
+    home = Path.home()
+    for p in (Path(r"D:\Projects"), Path(r"D:\AgentData"), home / "Desktop", home / "Documents"):
+        if p.exists():
+            roots.append(p)
+    return roots
+
+
+def _parse_path_list(raw: str | None) -> list[Path]:
+    if not raw or not raw.strip():
+        return _default_workspace_roots()
+    sep = ";" if ";" in raw else ","
+    paths: list[Path] = []
+    for item in raw.split(sep):
+        cleaned = item.strip().strip('"').strip("'")
+        if cleaned:
+            paths.append(Path(cleaned).expanduser())
+    return paths or _default_workspace_roots()
 
 
 def _parse_env_file_fallback(env_path: Path, *, override: bool = False) -> None:
@@ -82,17 +104,29 @@ class BotConfig:
     default_style: str = "concise"  # concise | workplace | sharp | friend
     llm_timeout_seconds: float = 45.0
     chat_max_history: int = 24
+    enable_smart_routing: bool = True  # 快慢双脑复杂度自动分流
+    auto_memory_extract: bool = True  # 后台无感长期记忆提炼
+    auto_rag_enabled: bool = True  # 聊天自动静默 RAG 预检索
+    feishu_plain_text_chat: bool = True  # 飞书日常聊天发原生纯文本（去卡片壳）
+    group_chat_mode: str = "smart"  # smart | active | mention_only
+    group_chat_cooldown_seconds: int = 90
+    group_chat_active_cooldown_seconds: int = 15
+    workspace_file_roots: list[Path] = field(default_factory=_default_workspace_roots)
 
-    # DeepSeek 通道（国内直连主力）
+    # DeepSeek 通道（国内直连主力：快脑 + 慢脑深度思考）
     deepseek_api_key: str = ""
     deepseek_api_base: str = "https://api.deepseek.com/v1"
     deepseek_model: str = "deepseek-chat"
+    deepseek_reasoning_model: str = "deepseek-reasoner"
 
-    # 通义千问 / 阿里云百炼 DashScope 通道（国内直连对话 + 千问 VL 识图）
+    # 通义千问 / 阿里云百炼 DashScope 通道（国内直连对话 + 慢脑 + 千问 VL 识图 + 联网 + 向量）
     qwen_api_key: str = ""
     qwen_api_base: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     qwen_model: str = "qwen-plus"
+    qwen_reasoning_model: str = "qwen-max"
     qwen_vl_model: str = "qwen-vl-max"
+    qwen_embedding_model: str = "text-embedding-v3"
+    qwen_enable_search: bool = True
 
     # 官方 Gemini API（google-genai >= 3.8.0 Interactions API）
     gemini_api_key: str = ""
@@ -105,7 +139,7 @@ class BotConfig:
     gemini_base_url: str = ""
     gemini_proxy: str = ""
     gemini_auto_transcribe_voice: bool = True
-    gemini_auto_analyze_image: bool = False
+    gemini_auto_analyze_image: bool = True
 
     # 飞书双向长连接
     feishu_enabled: bool = True
@@ -135,6 +169,17 @@ class BotConfig:
             except OSError:
                 return legacy
         return target
+
+    @property
+    def deliverables_dir(self) -> Path:
+        return self.data_dir / "deliverables"
+
+    @property
+    def allowed_local_roots(self) -> list[Path]:
+        roots = list(self.workspace_file_roots)
+        if self.deliverables_dir not in roots:
+            roots.append(self.deliverables_dir)
+        return roots
 
     @property
     def feishu_ready(self) -> bool:
@@ -227,9 +272,20 @@ class BotConfig:
             "default_style": self.default_style,
             "deepseek_configured": self.deepseek_ready,
             "deepseek_model": self.deepseek_model,
+            "deepseek_reasoning_model": self.deepseek_reasoning_model,
             "qwen_configured": self.qwen_ready,
             "qwen_model": self.qwen_model,
+            "qwen_reasoning_model": self.qwen_reasoning_model,
             "qwen_vl_model": self.qwen_vl_model,
+            "qwen_embedding_model": self.qwen_embedding_model,
+            "qwen_enable_search": self.qwen_enable_search,
+            "enable_smart_routing": self.enable_smart_routing,
+            "auto_memory_extract": self.auto_memory_extract,
+            "auto_rag_enabled": self.auto_rag_enabled,
+            "feishu_plain_text_chat": self.feishu_plain_text_chat,
+            "group_chat_mode": self.group_chat_mode,
+            "group_chat_cooldown_seconds": self.group_chat_cooldown_seconds,
+            "workspace_file_roots": [str(p) for p in self.workspace_file_roots],
             "gemini_configured": self.gemini_ready,
             "gemini_model": self.gemini_model,
             "gemini_proxy_configured": bool(self.gemini_proxy),
@@ -288,6 +344,10 @@ def load_config(env_file: Path | None = None, *, override_env: bool = False) -> 
     if style not in VALID_STYLES:
         style = "concise"
 
+    group_mode = os.environ.get("GROUP_CHAT_MODE", "smart").strip().lower() or "smart"
+    if group_mode not in VALID_GROUP_CHAT_MODES:
+        group_mode = "smart"
+
     fallbacks = [p.lower() for p in _parse_csv_list(os.environ.get("FALLBACK_PROVIDERS", "qwen,deepseek,gemini"))]
     if not fallbacks:
         fallbacks = ["qwen", "deepseek", "gemini"]
@@ -308,6 +368,7 @@ def load_config(env_file: Path | None = None, *, override_env: bool = False) -> 
     deepseek_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
     deepseek_base = os.environ.get("DEEPSEEK_API_BASE", "https://api.deepseek.com/v1").strip().rstrip("/")
     deepseek_model = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat"
+    deepseek_reasoning_model = os.environ.get("DEEPSEEK_REASONING_MODEL", "deepseek-reasoner").strip() or "deepseek-reasoner"
     if not deepseek_key and legacy_key and ("deepseek" in legacy_base.lower() or not legacy_base):
         deepseek_key = legacy_key
         if legacy_base:
@@ -320,12 +381,17 @@ def load_config(env_file: Path | None = None, *, override_env: bool = False) -> 
         os.environ.get("QWEN_API_BASE", "https://dashscope.aliyuncs.com/compatible-mode/v1").strip().rstrip("/")
     )
     qwen_model = os.environ.get("QWEN_MODEL", "qwen-plus").strip() or "qwen-plus"
+    qwen_reasoning_model = os.environ.get("QWEN_REASONING_MODEL", "qwen-max").strip() or "qwen-max"
     qwen_vl_model = os.environ.get("QWEN_VL_MODEL", "qwen-vl-max").strip() or "qwen-vl-max"
+    qwen_embedding_model = os.environ.get("QWEN_EMBEDDING_MODEL", "text-embedding-v3").strip() or "text-embedding-v3"
     if not qwen_key and legacy_key and "dashscope" in legacy_base.lower():
         qwen_key = legacy_key
         qwen_base = legacy_base
 
     gemini_key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+    raw_auto_img = os.environ.get("AUTO_ANALYZE_IMAGE")
+    if raw_auto_img is None:
+        raw_auto_img = os.environ.get("GEMINI_AUTO_ANALYZE_IMAGE")
 
     return BotConfig(
         tribody_base_url=os.environ.get("TRIBODY_BASE_URL", "http://127.0.0.1:8765").strip().rstrip("/"),
@@ -340,13 +406,25 @@ def load_config(env_file: Path | None = None, *, override_env: bool = False) -> 
         default_style=style,
         llm_timeout_seconds=_safe_float("LLM_TIMEOUT_SECONDS", 45.0, 5.0, 300.0),
         chat_max_history=_safe_int("CHAT_MAX_HISTORY", 24, 2, 100),
+        enable_smart_routing=_parse_bool(os.environ.get("ENABLE_SMART_ROUTING"), default=True),
+        auto_memory_extract=_parse_bool(os.environ.get("AUTO_MEMORY_EXTRACT"), default=True),
+        auto_rag_enabled=_parse_bool(os.environ.get("AUTO_RAG_ENABLED"), default=True),
+        feishu_plain_text_chat=_parse_bool(os.environ.get("FEISHU_PLAIN_TEXT_CHAT"), default=True),
+        group_chat_mode=group_mode,
+        group_chat_cooldown_seconds=_safe_int("GROUP_CHAT_COOLDOWN_SECONDS", 90, 5, 1800),
+        group_chat_active_cooldown_seconds=_safe_int("GROUP_CHAT_ACTIVE_COOLDOWN_SECONDS", 15, 3, 600),
+        workspace_file_roots=_parse_path_list(os.environ.get("WORKSPACE_FILE_ROOTS")),
         deepseek_api_key=deepseek_key,
         deepseek_api_base=deepseek_base,
         deepseek_model=deepseek_model,
+        deepseek_reasoning_model=deepseek_reasoning_model,
         qwen_api_key=qwen_key,
         qwen_api_base=qwen_base,
         qwen_model=qwen_model,
+        qwen_reasoning_model=qwen_reasoning_model,
         qwen_vl_model=qwen_vl_model,
+        qwen_embedding_model=qwen_embedding_model,
+        qwen_enable_search=_parse_bool(os.environ.get("QWEN_ENABLE_SEARCH"), default=True),
         gemini_api_key=gemini_key,
         gemini_model=os.environ.get("GEMINI_MODEL", "gemini-helium").strip() or "gemini-helium",
         gemini_thinking_level=thinking_level,
@@ -359,7 +437,7 @@ def load_config(env_file: Path | None = None, *, override_env: bool = False) -> 
         gemini_base_url=os.environ.get("GEMINI_BASE_URL", "").strip().rstrip("/"),
         gemini_proxy=os.environ.get("GEMINI_PROXY", "").strip(),
         gemini_auto_transcribe_voice=_parse_bool(os.environ.get("GEMINI_AUTO_TRANSCRIBE_VOICE"), default=True),
-        gemini_auto_analyze_image=_parse_bool(os.environ.get("GEMINI_AUTO_ANALYZE_IMAGE"), default=False),
+        gemini_auto_analyze_image=_parse_bool(raw_auto_img, default=True),
         feishu_enabled=_parse_bool(os.environ.get("FEISHU_ENABLED"), default=True),
         feishu_app_id=os.environ.get("FEISHU_APP_ID", "").strip(),
         feishu_app_secret=os.environ.get("FEISHU_APP_SECRET", "").strip(),

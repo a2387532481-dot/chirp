@@ -8,8 +8,9 @@ from typing import Any, Callable
 
 from .channels.base import IncomingMessage, RouterReply
 from .config import BotConfig
-from .doc_reader import extract_document_text
+from .doc_reader import extract_document_full_text, extract_document_text
 from .gemini_client import is_audio_filename, is_image_filename
+from .group_decider import GROUP_MODE_LABELS, resolve_group_mode
 from .model_router import STYLE_LABELS, resolve_style_key
 from .formatter import (
     format_daily_report,
@@ -27,30 +28,29 @@ from .web_tools import fetch_weather, fetch_webpage, format_search_results, web_
 
 logger = logging.getLogger(__name__)
 
-HELP_TEXT = """**小鸡 · CHIRP（v2.0.1 · 多模型 Skill-Agent 随身中枢）**
+HELP_TEXT = """**小鸡 · CHIRP（v2.2.0 · 免 @ 群友 + 真交付成品 Skill-Agent）**
 
-**多模型路由与去 AI 味风格**
-- `/风格 [极简|职场|犀利|朋友]` — 切换去口癖人设（支持 DeepSeek / 通义千问 / Gemini 自动降级）
-- `/统计 [天数]` — 响应延迟、Token 消耗、工具成功率与降级统计看板
+**真正动手干实事（直接用自然语言说即可）**
+- **建多维表格 / Excel**：直接说*“帮我建一个竞品对比多维表格”* → 优先建飞书多维表，无权限自动生成标准 `.xlsx` 发回聊天框（点「导入为多维表格」3 秒上云）
+- **写文档 / Word**：直接说*“把这套方案做成 Word 文档发我”* → 自动生成排版好的 `.docx`（或飞书云文档）
+- **画中文数据图表**：直接说*“把这几个渠道成交额画成排行图/折线图”* → 直接渲染高清 `.png` 发图
+- **表格精准统计**：发一个 `.xlsx`/`.csv` 后说*“按类目求和并导出前 10”* → 100% 精确计算并回传新表
+- **远程从电脑取文件**：直接说*“把我电脑里的简历 PDF 发过来”* → 白名单安全检索并直发飞书
 
-**可插拔 Skills 技能引擎**
+**群聊免 @ 模式与权限体检**
+- `/群聊模式 [智能|活跃|仅艾特]` — 按群切换免 @ 参与活跃度（群里直接说“小鸡安静点 / 活跃点”也能切）
+- `/体检` — 一键探测当前飞书应用实际具备哪些 API 权限（免 @ 群消息、发文件、群列表等）
+
+**快慢双脑、人设风格与 Skills**
+- `/风格 [自然|职场|犀利|朋友]` · `/统计 [天数]`
 - `/技能列表` · `/技能 <名> <内容>` · `/开启技能 <名>` · `/关闭技能 <名>`
 
-**长期记忆 & 个人知识库 RAG**
-- `/记住 [#分类] <内容>` · `/记忆` · `/忘掉 <编号>`
-- `/问知识库 <问题>` — 基于收藏夹与历史文档的 BM25 精准检索问答（带引用溯源）
+**长期记忆、个人知识库 RAG 与多模态**
+- `/记住 [#分类] <内容>` · `/记忆` · `/忘掉 <编号>` · `/问知识库 <问题>`
+- `/看图 [提问]` · `/转文字 [要求]` · `/读文件 [提问]`
 
-**多模态（识图 / 语音 / 文档）**
-- `/看图 [提问]` — 通义千问 VL（国内免翻墙）/ Gemini 多模态识图
-- `/转文字 [要求]` — Gemini Transcribe 1 高精度语音转写与去口癖提炼
-- `/读文件 [提问]` — PDF / Word / Excel / TXT / CSV 速读并自动入库 RAG
-
-**AI 运营情报早报 & 一键周报**
-- `/早报` — RSS 自动去重聚类 + 运营选题建议
-- `/周报 [天数]` — 自动汇总待办、收藏、群聊与项目进展生成结构化周报
-- `/订阅 <名称> <RSS链接>` · `/订阅列表` · `/取消订阅 <编号>`
-
-**群聊遥控、待办、收藏与 TriBody**
+**情报早报、周报、群聊遥控与待办**
+- `/早报` · `/周报 [天数]` · `/订阅 <名称> <RSS链接>` · `/订阅列表` · `/取消订阅 <编号>`
 - `/群列表` · `/发群 <群名或序号> <内容>` · `/转发 [群名]` · `/投票 <主题> | <选项1> | <选项2>` · `/总结 [条数]`
 - `/收藏 [#标签] <内容>` · `/查收藏 [关键词]` · `/删收藏 <编号>` · `/记一下` · `/待办` · `/完成待办 <编号>`
 - `/提醒` · `/取消提醒 <编号>` · `/天气 [城市]` · `/搜 <关键词>` · `/读网页 <URL>` · `/翻译` · `/润色`
@@ -108,8 +108,9 @@ class MessageRouter:
         if not text:
             return RouterReply(
                 title="小鸡",
-                content="我在呢！想聊点什么、查 TriBody 进度、设个定时提醒还是帮你在群里发通知？发 `/帮助` 看全部功能。",
+                content="在呢，直接说事就行，或者发 `/帮助` 看我都会干啥。",
                 card_template="blue",
+                as_card=False,
             )
 
         normalized = "/" + text[1:] if text.startswith("／") else text
@@ -126,8 +127,9 @@ class MessageRouter:
             is_group=(msg.chat_type == "group"),
             allow_admin_write=self._is_admin(msg.sender_id),
             on_stream_update=msg.on_stream_update,
+            proactive_group=bool(msg.proactive),
         )
-        return RouterReply(title="小鸡", content=reply_text, card_template="blue")
+        return RouterReply(title="小鸡", content=reply_text, card_template="blue", as_card=False)
 
     def _handle_command(self, msg: IncomingMessage, text: str) -> RouterReply:
         parts = text.split(maxsplit=1)
@@ -169,6 +171,66 @@ class MessageRouter:
                 card_template="green",
             )
 
+        # --- 群聊免 @ 参与模式切换 ---
+        if cmd in ("/群聊模式", "/群模式", "/groupmode"):
+            target_chat_id = msg.chat_id if msg.chat_type == "group" else ""
+            if not arg:
+                cur_mode = (
+                    self.storage.get_group_mode(target_chat_id, default=self.config.group_chat_mode)
+                    if target_chat_id
+                    else self.config.group_chat_mode
+                )
+                scope_name = "本群当前模式" if target_chat_id else "全局默认群聊模式"
+                lines = [f"**{scope_name}**：`{cur_mode}` — {GROUP_MODE_LABELS.get(cur_mode, cur_mode)}", "", "**可选模式**"]
+                for k, desc in GROUP_MODE_LABELS.items():
+                    mark = "（当前）" if k == cur_mode else ""
+                    lines.append(f"- `{k}`：{desc}{mark}")
+                lines.append("\n发送 `/群聊模式 智能` · `/群聊模式 活跃` · `/群聊模式 仅艾特` 即可一键切换（群里直接说“小鸡安静点 / 活跃点”也能切）。")
+                return RouterReply(title="群聊免 @ 参与模式", content="\n".join(lines), card_template="indigo")
+
+            resolved_mode = resolve_group_mode(arg)
+            if not resolved_mode:
+                return RouterReply(
+                    title="未识别群聊模式",
+                    content="可选模式：`智能`（smart） / `活跃`（active） / `仅艾特`（mention_only）",
+                    card_template="orange",
+                )
+            if target_chat_id:
+                self.storage.set_group_mode(target_chat_id, resolved_mode)
+                return RouterReply(
+                    title="群聊模式已更新",
+                    content=f"本群已切换为 **{GROUP_MODE_LABELS[resolved_mode]}**（`{resolved_mode}`）。",
+                    card_template="green",
+                )
+            self.config.group_chat_mode = resolved_mode
+            if self.feishu_channel is not None and hasattr(self.feishu_channel, "group_decider"):
+                self.feishu_channel.group_decider.default_mode = resolved_mode
+            return RouterReply(
+                title="默认群聊模式已更新",
+                content=f"已将默认群聊模式切换为 **{GROUP_MODE_LABELS[resolved_mode]}**（`{resolved_mode}`）。在任意群里发送 `/群聊模式` 可单独覆写该群。",
+                card_template="green",
+            )
+
+        # --- 飞书权限与能力一键体检 ---
+        if cmd in ("/体检", "/自检", "/doctor", "/probe"):
+            lines = [
+                f"**小鸡 · CHIRP v2.2.0 能力体检**",
+                f"- 对话模型链：`{' -> '.join(self.config.resolve_provider_chain('chat')) or '未配置'}`",
+                f"- 识图模型链：`{' -> '.join(self.config.resolve_provider_chain('vision')) or '未配置'}`",
+                f"- 默认群聊模式：`{self.config.group_chat_mode}`（冷却 {self.config.group_chat_cooldown_seconds}s）",
+                f"- 本地交付物目录：`{self.config.deliverables_dir}`",
+                "",
+                "**飞书权限实测**",
+            ]
+            if self.feishu_channel is not None and hasattr(self.feishu_channel, "probe_capabilities"):
+                probe = self.feishu_channel.probe_capabilities()
+                for label, ok, detail in probe.get("checks") or []:
+                    icon = "✅" if ok else "⚠️"
+                    lines.append(f"- {icon} **{label}**：{detail}")
+            else:
+                lines.append("- ⚠️ 当前未挂载飞书通道（离线/CLI 模式）")
+            return RouterReply(title="小鸡能力与权限体检", content="\n".join(lines), card_template="indigo")
+
         # --- 可插拔 Skills 技能引擎 ---
         if cmd in ("/技能列表", "/skills"):
             return RouterReply(title="小鸡 · CHIRP 技能库", content=self.brain.skills.format_catalog(), card_template="indigo")
@@ -202,6 +264,7 @@ class MessageRouter:
                 return RouterReply(title="未找到技能", content=f"未找到技能 `{sub[0]}`，发 `/技能列表` 查看全部可用技能。", card_template="orange")
             prompt = f"请严格按照【{spec.title}】技能规范处理以下内容：\n{spec.instructions}\n\n待处理内容：\n{sub[1]}"
             res = self.brain.chat(msg.session_id, prompt, persist_history=False, enable_tools=False, task_type=f"skill:{spec.name}")
+            self.brain.record_context_turn(msg.session_id, f"[技能:{spec.title}] {sub[1][:240]}", res)
             return RouterReply(title=f"技能 · {spec.title}", content=res, card_template="indigo")
 
         # --- 长期用户记忆（Long-term Memory） ---
@@ -253,6 +316,7 @@ class MessageRouter:
                     card_template="indigo",
                 )
             ans = self.brain.answer_from_knowledge_base(msg.session_id, arg)
+            self.brain.record_context_turn(msg.session_id, f"[问知识库] {arg}", ans)
             return RouterReply(title="知识库 RAG 回答", content=ans, card_template="indigo")
 
         # --- 一键自动周报 & 全链路可观测性看板 ---
@@ -439,8 +503,9 @@ class MessageRouter:
                     except Exception as pdf_exc:
                         logger.warning("Gemini 原生 PDF 解析失败，自动回退本地文本提取：%s", pdf_exc)
 
+                full_doc_text = extract_document_full_text(file_name, raw_bytes)
+                self.brain.rag.index_document(file_name, full_doc_text)
                 doc_text = extract_document_text(file_name, raw_bytes)
-                self.brain.rag.index_document(file_name, doc_text)
                 if not self.config.any_llm_ready:
                     return RouterReply(title=f"文档正文 · {file_name[:24]}", content=doc_text[:2800], card_template="indigo")
                 if arg:
@@ -451,6 +516,7 @@ class MessageRouter:
                         f"{doc_text}"
                     )
                 digest = self.brain.chat(msg.session_id, prompt, persist_history=False, task_type="doc_summary")
+                self.brain.record_context_turn(msg.session_id, f"[读文件:{file_name}] {arg or '总结文档'}", digest)
                 return RouterReply(title=f"文档速读 · {file_name[:24]}", content=digest, card_template="indigo")
             except Exception as exc:
                 return RouterReply(title="文档读取失败", content=f"解析失败：{exc}", card_template="red")
@@ -552,7 +618,8 @@ class MessageRouter:
                 "直接给出译文即可，无需多余寒暄：\n\n" + arg
             )
             res = self.brain.chat(msg.session_id, prompt, persist_history=False)
-            return RouterReply(title="中英互译", content=res, card_template="blue")
+            self.brain.record_context_turn(msg.session_id, f"[翻译] {arg[:200]}", res)
+            return RouterReply(title="中英互译", content=res, card_template="blue", as_card=False)
 
         if cmd in ("/润色", "/polish"):
             if not arg:
@@ -562,7 +629,8 @@ class MessageRouter:
                 + arg
             )
             res = self.brain.chat(msg.session_id, prompt, persist_history=False)
-            return RouterReply(title="职场沟通润色", content=res, card_template="indigo")
+            self.brain.record_context_turn(msg.session_id, f"[润色] {arg[:200]}", res)
+            return RouterReply(title="职场沟通润色", content=res, card_template="indigo", as_card=False)
 
         if cmd in ("/投票", "/poll"):
             if not self._is_admin(msg.sender_id):
@@ -748,10 +816,25 @@ class MessageRouter:
             if msg.on_stream_update:
                 msg.on_stream_update("", "正在联网检索最新信息…")
             try:
+                if (
+                    self.config.qwen_ready
+                    and self.config.qwen_enable_search
+                    and self.brain._web_http_client is None
+                ):
+                    qwen_ans = self.brain.openai.search_via_qwen(arg)
+                    if qwen_ans:
+                        self.brain.record_context_turn(msg.session_id, f"[联网搜索] {arg}", qwen_ans)
+                        return RouterReply(
+                            title=f"联网搜索 · {arg[:20]}",
+                            content=qwen_ans,
+                            card_template="blue",
+                        )
                 results = web_search(arg, max_results=5, http_client=self.brain._web_http_client)
+                formatted = format_search_results(arg, results)
+                self.brain.record_context_turn(msg.session_id, f"[联网搜索] {arg}", formatted)
                 return RouterReply(
                     title=f"联网搜索 · {arg[:20]}",
-                    content=format_search_results(arg, results),
+                    content=formatted,
                     card_template="blue",
                 )
             except Exception as exc:
@@ -784,6 +867,7 @@ class MessageRouter:
                     on_stream_update=msg.on_stream_update,
                     persist_history=False,
                 )
+                self.brain.record_context_turn(msg.session_id, f"[读网页:{page['title'][:80]}]", digest)
                 return RouterReply(title=f"网页速读 · {page['title'][:24]}", content=digest, card_template="indigo")
             except Exception as exc:
                 return RouterReply(title="网页读取失败", content=f"读取失败：{exc}", card_template="red")

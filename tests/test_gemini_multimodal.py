@@ -69,7 +69,7 @@ class TestGeminiMultimodal(unittest.TestCase):
         self.assertEqual(cfg.gemini_thinking_level, "medium")
         self.assertTrue(cfg.gemini_google_search)
         self.assertTrue(cfg.gemini_auto_transcribe_voice)
-        self.assertFalse(cfg.gemini_auto_analyze_image)
+        self.assertTrue(cfg.gemini_auto_analyze_image)
         self.assertTrue(cfg.gemini_ready)
 
         # 图片魔数识别
@@ -293,7 +293,7 @@ class TestGeminiMultimodal(unittest.TestCase):
         self.assertEqual(dispatched_msgs[0].text, "/转文字")
         self.assertIsNotNone(self.storage.get_kv("last_audio_msg:feishu:oc_p2p"))
 
-        # 私聊发图片：默认仅暂存并给出 /看图 引导，不打扰纯转发
+        # 私聊发图片：v2.1 默认自动识图（直接触发 /看图，告别菜单卡片）
         img_event = SimpleNamespace(
             event=SimpleNamespace(
                 message=SimpleNamespace(
@@ -309,7 +309,7 @@ class TestGeminiMultimodal(unittest.TestCase):
         )
         feishu._handle_message_event(img_event)
         self.assertIsNotNone(self.storage.get_kv("last_image_msg:feishu:oc_p2p"))
-        self.assertTrue(any("/看图" in body for _, body in card_replies))
+        self.assertEqual(dispatched_msgs[-1].text, "/看图")
 
 
 if __name__ == "__main__":

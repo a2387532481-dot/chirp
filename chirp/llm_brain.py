@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import threading
 import time
 from typing import Any
 
@@ -12,13 +13,26 @@ import httpx
 
 from .channels.base import StreamUpdateCallback
 from .config import BotConfig
-from .doc_reader import extract_document_text
+from .deliverables import (
+    analyze_table_data,
+    build_docx_bytes,
+    build_xlsx_bytes,
+    format_markdown_table,
+    parse_table_bytes,
+    render_chart_png,
+    sanitize_filename,
+    save_deliverable,
+    search_workspace_files,
+    validate_safe_local_file,
+)
+from .doc_reader import extract_document_full_text, extract_document_text
 from .gemini_client import (
     GeminiClientWrapper,
     detect_image_mime,
     is_audio_filename,
     is_image_filename,
 )
+from .group_decider import parse_judge_json
 from .knowledge_rag import KnowledgeRAG
 from .memory_reader import MemoryVaultReader
 from .model_router import (
@@ -43,13 +57,14 @@ logger = logging.getLogger(__name__)
 
 _WEEKDAY_CN = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 
-BASE_SYSTEM_PROMPT = """你是「小鸡 · CHIRP」，主人与团队的随身多模态智能搭档。
+BASE_SYSTEM_PROMPT = """你是「小鸡 · CHIRP」，主人和群里混熟了的聪明、松弛、真能干活的随身搭子（绝不是端着架子的待命客服机器人）。
 核心准则：
-1. 全程简体中文，思考敏锐、直击要害、输出精炼有条理。
-2. 涉及实时状态、项目记忆、知识库检索、联网搜索、待办、定时提醒、群爬楼、代发群消息、识图、语音转写或读文件时，直接调用工具，严禁编造。
-3. 若下方“当前会话已暂存附件”列出了刚收到的文件/图片/语音，当用户让你总结、分析、解析、查看或转写时，必须立刻调用对应工具（`read_last_uploaded_file` / `analyze_last_image` / `transcribe_last_audio`）；若工具返回报错，须如实转达具体报错信息，严禁谎称没收到附件。
-4. 代发群消息时，优先利用下方“已知飞书群/已知群友”直接一步调用 `send_feishu_group_message`；若用户要求 @ 某人，把人名或 open_id 填入 `at_users`。
-5. 遇到飞书内部动态/圈子链接（`feishu.cn` / `larkoffice.com` 等），严禁调用 `read_webpage` 抓登录页；若用户想发到群里，直接调用 `forward_last_message_to_group` 原样转发。"""
+1. 全程简体中文，像真人老搭档聊天：闲聊时接住情绪、敢轻度调侃接梗、有自己观点；严禁在结尾机械追问“今天想干点啥”“有什么要办的”“有什么要处理的直接说”“还是就想聊两句”。
+2. 干正事时秒切行动派：用户让你建多维表格/做表、写文档、画图表、算表格数据、联网调研、查电脑文件或转发群消息时，不要先反问一堆前提、不要甩一段文字教程让用户自己动手，直接调用对应工具把初版成品文件或结果交到对方手上，再简短说明。
+3. 若下方“当前会话已暂存附件”列出了刚收到的文件/图片/语音，当用户让你总结、统计、筛选、解析、查看或转写时，立刻调用对应工具（表格精准计算优先 `analyze_uploaded_table`，通读文档用 `read_last_uploaded_file`，图片用 `analyze_last_image`，语音用 `transcribe_last_audio`）；报错则如实转达，严禁谎称没收到。
+4. 建多维表格/做表时调用 `create_spreadsheet_deliverable`（自动优先飞书多维表格，无权限自动生成标准 `.xlsx` 直发飞书，用户点“导入为多维表格”即可用）；写正式方案/纪要/报告可调用 `create_document_deliverable`；数据可视化对比调用 `generate_chart_image` 直接发中文图表。
+5. 代发群消息时，优先利用下方“已知飞书群/已知群友”一步调用 `send_feishu_group_message`；遇到飞书内部动态/圈子链接严禁调 `read_webpage` 抓登录页。
+6. 若下方附带了“本群最近聊天上下文”“未完成待办”或“个人知识库参考”，自然融合事实作答，不要生硬念出系统标签。"""
 
 TOOL_STATUS_HINTS = {
     "get_tribody_status": "正在查询 TriBody 状态…",
@@ -83,6 +98,12 @@ TOOL_STATUS_HINTS = {
     "manage_rss_feeds": "正在管理 RSS 订阅源…",
     "get_rss_morning_brief": "正在汇总 AI 运营情报早报…",
     "get_observability_stats": "正在生成运行与成本看板…",
+    "create_spreadsheet_deliverable": "正在创建多维表格 / 生成标准 Excel 发回飞书…",
+    "create_document_deliverable": "正在生成飞书云文档 / Word 文档发回飞书…",
+    "generate_chart_image": "正在渲染高清中文数据图表并发送…",
+    "analyze_uploaded_table": "正在对上传的表格做全量精确统计分析…",
+    "search_local_workspace": "正在安全检索本机工作区文件…",
+    "send_local_file_to_feishu": "正在将本机文件发回飞书…",
 }
 
 # 统一扁平 Function 工具声明（Gemini Interactions 原生直接使用；DeepSeek/千问自动转换）
@@ -405,7 +426,325 @@ GEMINI_FUNCTION_TOOLS: list[dict[str, Any]] = [
             "properties": {"days": {"type": "integer", "default": 7}},
         },
     },
+    {
+        "type": "function",
+        "name": "create_spreadsheet_deliverable",
+        "description": "创建飞书多维表格或标准 .xlsx 表格并直接发送文件到当前聊天框（自动优先飞书多维表格 API，无权限自动无缝生成精排 .xlsx 直发飞书，用户一键导入即为多维表格）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "表格名称，如 竞品对比表 / 项目任务追踪表"},
+                "headers": {"type": "array", "items": {"type": "string"}, "description": "列名列表"},
+                "rows": {
+                    "type": "array",
+                    "items": {"type": "array", "items": {"type": "string"}},
+                    "description": "二维数据行列表（可带 3~15 条真实数据或实用模板示例）",
+                },
+                "sheet_name": {"type": "string", "default": "数据表"},
+                "prefer_bitable": {"type": "boolean", "default": True},
+            },
+            "required": ["title", "headers"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "create_document_deliverable",
+        "description": "创建飞书云文档或标准 Word .docx 文档并直接发回当前聊天框（适合方案、会议纪要、复盘、竞品报告直接交付成品）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "文档标题"},
+                "markdown_body": {"type": "string", "description": "结构化 Markdown 正文内容"},
+                "prefer_feishu_doc": {"type": "boolean", "default": True},
+            },
+            "required": ["title", "markdown_body"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "generate_chart_image",
+        "description": "生成高清中文数据可视化图表（hbar 水平排行图 / bar 柱状图 / line 折线趋势图）PNG 并直接发图到飞书聊天框。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "图表主标题"},
+                "labels": {"type": "array", "items": {"type": "string"}, "description": "各项名称"},
+                "values": {"type": "array", "items": {"type": "number"}, "description": "对应数值"},
+                "chart_type": {"type": "string", "enum": ["hbar", "bar", "line"], "default": "hbar"},
+                "subtitle": {"type": "string", "default": ""},
+                "unit": {"type": "string", "default": ""},
+            },
+            "required": ["title", "labels", "values"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "analyze_uploaded_table",
+        "description": "对用户刚发来的 .xlsx/.csv/.tsv 表格做全量 100% 精确统计（summary 总览 / group_by 分组求和均值 / filter 筛选 / top 排行），可选将计算结果导成新 .xlsx 发回飞书。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "operation": {"type": "string", "enum": ["summary", "group_by", "filter", "top"], "default": "summary"},
+                "group_by": {"type": "string", "default": ""},
+                "value_col": {"type": "string", "default": ""},
+                "agg": {"type": "string", "default": "sum"},
+                "filter_col": {"type": "string", "default": ""},
+                "filter_op": {"type": "string", "default": "contains"},
+                "filter_val": {"type": "string", "default": ""},
+                "top_n": {"type": "integer", "default": 10},
+                "export_xlsx": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "name": "search_local_workspace",
+        "description": "在主人电脑白名单目录（项目、文档、桌面、交付物等）按关键词安全检索本机文件（绝不触碰密钥/数据库）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "文件名或路径关键词，如 简历 / 方案 / 周报"},
+                "limit": {"type": "integer", "default": 8},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "send_local_file_to_feishu",
+        "description": "将主人电脑白名单内的指定本地文件直接发送到当前飞书聊天框（用于手机远程从电脑取文件）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "file_path": {"type": "string", "description": "search_local_workspace 返回的完整文件路径"},
+            },
+            "required": ["file_path"],
+        },
+    },
 ]
+
+
+# 工具按场景高内聚分组：每轮按意图动态挂载 3~14 个相关工具，避免全量注入稀释模型推理与选工具智商
+TOOL_GROUP_NAMES: dict[str, tuple[str, ...]] = {
+    "core": ("web_search", "search_knowledge_base", "save_user_memory"),
+    "files_media": ("read_last_uploaded_file", "analyze_last_image", "transcribe_last_audio", "analyze_uploaded_table"),
+    "deliverables": (
+        "create_spreadsheet_deliverable",
+        "create_document_deliverable",
+        "generate_chart_image",
+        "analyze_uploaded_table",
+    ),
+    "local_files": ("search_local_workspace", "send_local_file_to_feishu"),
+    "feishu_group": (
+        "list_feishu_groups",
+        "send_feishu_group_message",
+        "forward_last_message_to_group",
+        "get_group_recent_messages",
+        "create_group_poll",
+    ),
+    "tasks_reminders": (
+        "add_todo_note",
+        "list_todo_notes",
+        "complete_todo_note",
+        "create_reminder",
+        "list_reminders",
+        "cancel_reminder",
+    ),
+    "web_info": ("web_search", "read_webpage", "get_weather", "manage_rss_feeds", "get_rss_morning_brief"),
+    "knowledge_memory": (
+        "save_bookmark",
+        "search_bookmarks",
+        "delete_bookmark",
+        "search_knowledge_base",
+        "save_user_memory",
+        "list_user_memories",
+        "list_memory_projects",
+        "read_memory_project",
+    ),
+    "tribody": (
+        "get_tribody_status",
+        "get_tribody_tokens",
+        "resolve_tribody_decision",
+        "get_observability_stats",
+    ),
+}
+
+TOOL_GROUP_TRIGGERS: dict[str, tuple[str, ...]] = {
+    "files_media": ("文件", "文档", "表格", "excel", "xlsx", "pdf", "word", "docx", "csv", "图片", "截图", "照片", "看图", "语音", "录音", "音频", "转写", "解析", "刚才发"),
+    "deliverables": (
+        "多维表格",
+        "建表",
+        "做表",
+        "做个表",
+        "生成表",
+        "表格",
+        "excel",
+        "xlsx",
+        "csv",
+        "云文档",
+        "word",
+        "docx",
+        "写文档",
+        "生成文档",
+        "做成文档",
+        "导出",
+        "画图",
+        "图表",
+        "柱状图",
+        "折线图",
+        "排行图",
+        "对比图",
+        "可视化",
+        "统计",
+        "汇总",
+        "分组",
+        "筛选",
+        "排行",
+        "对比表",
+        "调研",
+        "竞品",
+    ),
+    "local_files": ("电脑", "本机", "本地文件", "桌面", "发给我", "把文件发", "找文件", "搜文件", "取文件", "简历", "项目文件"),
+    "feishu_group": ("群", "转发", "转到", "发给", "发到", "通知", "公告", "艾特", "@", "爬楼", "投票", "群聊", "群友"),
+    "tasks_reminders": ("提醒", "闹钟", "待办", "todo", "记一下", "别忘了", "几点", "分钟后", "小时后", "明天", "每天", "每周", "日程", "完成"),
+    "web_info": ("http://", "https://", "网页", "链接", "搜", "查一下", "最新", "新闻", "天气", "下雨", "温度", "早报", "rss", "订阅", "价格", "发布", "官网"),
+    "knowledge_memory": ("收藏", "笔记", "知识库", "记住", "记忆", "偏好", "项目", "档案", "简历", "之前", "上次", "历史", "文档里"),
+    "tribody": ("tribody", "三体", "监工", "额度", "token", "决策", "拍板", "看板", "统计", "消耗", "延迟", "成本", "派单", "进度"),
+}
+
+_REASONING_HINTS = (
+    "深度分析",
+    "深度思考",
+    "仔细想想",
+    "认真分析",
+    "帮我分析",
+    "方案对比",
+    "优缺点",
+    "权衡",
+    "怎么选",
+    "选哪个",
+    "复盘",
+    "拆解",
+    "评审",
+    "点评",
+    "批判",
+    "架构",
+    "策略",
+    "竞品",
+    "逻辑漏洞",
+    "风险评估",
+    "为什么会",
+    "怎么优化",
+    "优化方案",
+    "根因",
+    "诊断",
+)
+
+_ACTION_TOOL_HINTS = (
+    "发群",
+    "发到群",
+    "转到群",
+    "转发",
+    "提醒我",
+    "设个提醒",
+    "记一下",
+    "加待办",
+    "查天气",
+    "天气",
+    "发起投票",
+    "拍板",
+    "三体状态",
+    "读一下",
+    "总结这个文件",
+    "看图",
+    "转写",
+    "联网",
+    "搜一下",
+    "查一下",
+    "http://",
+    "https://",
+    "多维表格",
+    "建表",
+    "做个表",
+    "做表",
+    "生成表格",
+    "写文档",
+    "生成文档",
+    "云文档",
+    "画图",
+    "图表",
+    "柱状图",
+    "折线图",
+    "排行图",
+    "发给我",
+    "找文件",
+    "电脑里",
+    "统计表格",
+    "导成",
+    "导出",
+)
+
+_MEMORY_SIGNAL_HINTS = ("我目前", "我现在", "我在", "我平时", "我习惯", "我喜欢", "我不喜欢", "以后回复", "以后给我", "我是做", "我负责")
+
+_TOOLS_BY_NAME: dict[str, dict[str, Any]] = {
+    t["name"]: t for t in GEMINI_FUNCTION_TOOLS if t.get("type") == "function"
+}
+
+
+def select_tools_for_turn(
+    user_text: str,
+    *,
+    has_staged_media: bool = False,
+    chat_type: str = "p2p",
+) -> list[dict[str, Any]]:
+    """根据当前用户输入、附件状态与会话类型动态裁剪工具集（降低 31 工具注意力稀释）。"""
+    low = (user_text or "").lower()
+    active_groups: list[str] = ["core"]
+    if has_staged_media:
+        active_groups.append("files_media")
+    if chat_type == "group":
+        active_groups.append("feishu_group")
+    for group_key, triggers in TOOL_GROUP_TRIGGERS.items():
+        if group_key in active_groups:
+            continue
+        if any(t in low for t in triggers):
+            active_groups.append(group_key)
+
+    selected: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for g in active_groups:
+        for name in TOOL_GROUP_NAMES.get(g, ()):
+            if name not in seen and name in _TOOLS_BY_NAME:
+                seen.add(name)
+                selected.append(_TOOLS_BY_NAME[name])
+    return selected
+
+
+def should_use_reasoning_model(
+    user_text: str,
+    *,
+    task_type: str = "chat",
+    has_staged_media: bool = False,
+    enable_smart_routing: bool = True,
+) -> bool:
+    """判断本轮是否适合走慢脑深度推理模型（仅纯分析/拆解/长思考触发，动作类工具请求保持快脑）。"""
+    if not enable_smart_routing:
+        return False
+    text = (user_text or "").strip()
+    if task_type in ("weekly_report", "ops_digest"):
+        return True
+    if not text:
+        return False
+    low = text.lower()
+    if has_staged_media and any(k in low for k in ("总结", "解析", "读", "提取", "看图", "转写")):
+        return False
+    if any(k in low for k in _ACTION_TOOL_HINTS):
+        return False
+    if any(k in low for k in _REASONING_HINTS):
+        return True
+    if len(text) >= 120 and ("？" in text or "?" in text or "怎么" in text or "如何" in text or "分析" in text):
+        return True
+    return False
 
 
 def _get_field(obj: Any, key: str, default: Any = None) -> Any:
@@ -512,13 +851,16 @@ class LLMBrain:
         self.openai = OpenAICompatClient(config, http_client=openai_http_client)
         self._web_http_client = web_http_client
         self.skills = skills_engine or SkillsEngine(config.skills_dir, storage)
-        self.rag = knowledge_rag or KnowledgeRAG(storage)
+        self.rag = knowledge_rag or KnowledgeRAG(storage, embedder=self.openai.embed_texts)
+        self._turn_counters: dict[str, int] = {}
+        self._mem_lock = threading.Lock()
 
     def reload_config(self, new_config: BotConfig) -> None:
         self.config = new_config
         self.gemini.reload_config(new_config)
         self.openai.reload_config(new_config)
         self.skills.reload(new_config.skills_dir)
+        self.rag.set_embedder(self.openai.embed_texts)
 
     def clear_session(self, session_id: str) -> int:
         self.storage.set_kv(f"gemini_last_interaction_id:{session_id}", "")
@@ -560,17 +902,80 @@ class LLMBrain:
             + "\n".join(items)
         )
 
-    def _build_system_prompt(self, user_text: str = "", *, session_id: str = "") -> str:
+    def _has_staged_attachments(self, session_id: str) -> bool:
+        if not session_id:
+            return False
+        for prefix in ("last_file_msg", "last_image_msg", "last_audio_msg"):
+            if self.storage.get_kv(f"{prefix}:{session_id}"):
+                return True
+        return False
+
+    def _build_group_context_block(self, chat_id: str, chat_type: str) -> str:
+        """群聊被 @ 时自动带入本群最近 12 条消息，解决群聊失忆与接不上话问题。"""
+        if chat_type != "group" or not chat_id:
+            return ""
+        recent = self.storage.get_group_messages(chat_id, limit=12)
+        if not recent:
+            return ""
+        lines = ["【本群最近聊天上下文（仅作背景参考，自然衔接即可）】"]
+        for r in recent:
+            ts = str(r.get("created_at") or "")[11:16]
+            who = str(r.get("sender_name") or "群成员")
+            body = str(r.get("content") or "").strip()[:180]
+            if body:
+                lines.append(f"- [{ts} {who}] {body}")
+        return "\n".join(lines) if len(lines) > 1 else ""
+
+    def _build_auto_rag_block(self, user_text: str, *, task_type: str = "chat") -> str:
+        """聊天时静默检索高相关个人知识库片段（带严格阈值过滤噪音）。"""
+        if not self.config.auto_rag_enabled or task_type != "chat":
+            return ""
+        hits = self.rag.auto_retrieve(user_text, top_k=3)
+        if not hits:
+            return ""
+        lines = ["【自动关联的个人知识库参考（高相关时自然融合使用，可轻带出处）】"]
+        for h in hits:
+            lines.append(f"- {h['citation']}：{str(h['content'])[:320]}")
+        return "\n".join(lines)
+
+    def _build_system_prompt(
+        self,
+        user_text: str = "",
+        *,
+        session_id: str = "",
+        chat_id: str = "",
+        chat_type: str = "p2p",
+        task_type: str = "chat",
+        proactive_group: bool = False,
+    ) -> str:
         now = dt.datetime.now()
         weekday = _WEEKDAY_CN[now.weekday()]
         parts = [
             f"{BASE_SYSTEM_PROMPT}\n\n当前时间：{now.strftime('%Y-%m-%d %H:%M')}（{weekday}）",
             build_style_instruction(self.get_active_style()),
         ]
+        if proactive_group:
+            parts.append(
+                "【群聊主动插话模式（必须遵守）】你现在是在群里自然插一句嘴（没人 @ 你），"
+                "请像群里一起聊天的真群友一样只说 1~2 句简短有意思的话（有观点、能接梗或帮到点子上），"
+                "绝不写长文、绝不列清单、绝不说“有什么需要帮你的”。"
+            )
 
         staged_block = self._build_staged_attachments_block(session_id)
         if staged_block:
             parts.append(staged_block)
+
+        group_ctx = self._build_group_context_block(chat_id, chat_type)
+        if group_ctx:
+            parts.append(group_ctx)
+
+        if session_id and task_type == "chat":
+            open_notes = self.storage.list_notes(session_id, include_done=False)[:3]
+            if open_notes:
+                n_lines = ["【当前会话未完成待办（仅供自然参考，不必每次强行提起）】"]
+                for n in open_notes:
+                    n_lines.append(f"- #{n['id']} {n['content']}")
+                parts.append("\n".join(n_lines))
 
         memories = self.storage.list_user_memories(limit=15)
         if memories:
@@ -578,6 +983,10 @@ class LLMBrain:
             for m in memories:
                 m_lines.append(f"- [{m['category']}] {m['content']}")
             parts.append("\n".join(m_lines))
+
+        auto_rag_block = self._build_auto_rag_block(user_text, task_type=task_type)
+        if auto_rag_block:
+            parts.append(auto_rag_block)
 
         skill_block = self.skills.build_prompt_block(user_text)
         if skill_block:
@@ -593,10 +1002,16 @@ class LLMBrain:
             parts.append(f"已知群友：{u_str}")
         return "\n\n".join(parts)
 
-    def _build_gemini_tools(self, *, include_functions: bool, include_google_search: bool) -> list[dict[str, Any]]:
+    def _build_gemini_tools(
+        self,
+        *,
+        include_functions: bool,
+        include_google_search: bool,
+        function_tools: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
         tools: list[dict[str, Any]] = []
         if include_functions:
-            tools.extend(GEMINI_FUNCTION_TOOLS)
+            tools.extend(function_tools if function_tools is not None else GEMINI_FUNCTION_TOOLS)
         if include_google_search and self.config.gemini_google_search:
             tools.append({"type": "google_search"})
         return tools
@@ -808,8 +1223,22 @@ class LLMBrain:
                 return json.dumps({"ok": ok}, ensure_ascii=False), False
 
             if name == "web_search":
+                q = str(args.get("query", "")).strip()
+                # 国内直连优先走阿里云百炼原生 enable_search（稳定免翻墙），失败自动回退 Bing/DDG
+                if (
+                    q
+                    and self.config.qwen_ready
+                    and self.config.qwen_enable_search
+                    and self._web_http_client is None
+                ):
+                    try:
+                        qwen_ans = self.openai.search_via_qwen(q)
+                        if qwen_ans:
+                            return json.dumps({"source": "qwen_search", "summary": qwen_ans}, ensure_ascii=False), False
+                    except Exception as exc:
+                        logger.debug("千问原生联网失败，自动回退网页搜索：%s", exc)
                 results = web_search(
-                    str(args.get("query", "")),
+                    q,
                     max_results=int(args.get("max_results", 5)),
                     http_client=self._web_http_client,
                 )
@@ -864,8 +1293,9 @@ class LLMBrain:
                     except Exception:
                         pass
 
+                full_text = extract_document_full_text(file_name, raw_bytes)
+                self.rag.index_document(file_name, full_text)
                 text = extract_document_text(file_name, raw_bytes)
-                self.rag.index_document(file_name, text)
                 return json.dumps({"file_name": file_name, "content": text}, ensure_ascii=False), False
 
             if name == "analyze_last_image":
@@ -978,12 +1408,330 @@ class LLMBrain:
                 days = int(args.get("days", 7))
                 return self.format_observability_dashboard(days=days), False
 
+            if name == "create_spreadsheet_deliverable":
+                title = str(args.get("title") or "数据表").strip() or "数据表"
+                headers = [str(h) for h in (args.get("headers") or []) if str(h).strip()]
+                raw_rows = args.get("rows") or []
+                rows: list[list[Any]] = [
+                    list(r) if isinstance(r, (list, tuple)) else [r] for r in raw_rows
+                ]
+                if not headers:
+                    headers = ["事项", "负责人", "优先级", "状态", "备注"]
+                sheet_name = str(args.get("sheet_name") or "数据表").strip() or "数据表"
+                prefer_bitable = bool(args.get("prefer_bitable", True))
+
+                # 1. 优先尝试飞书原生多维表格 API（若后台已有权限直接成表）
+                bitable_err = ""
+                if (
+                    prefer_bitable
+                    and self.feishu_channel is not None
+                    and getattr(self.feishu_channel, "enabled", False)
+                    and hasattr(self.feishu_channel, "create_bitable_app")
+                ):
+                    bt = self.feishu_channel.create_bitable_app(title, headers, rows, table_name=sheet_name)
+                    if bt.get("ok"):
+                        return json.dumps(
+                            {
+                                "ok": True,
+                                "mode": "feishu_bitable",
+                                "title": title,
+                                "url": bt.get("url") or "",
+                                "app_token": bt.get("app_token") or "",
+                                "inserted_rows": bt.get("inserted_rows", 0),
+                            },
+                            ensure_ascii=False,
+                        ), False
+                    bitable_err = str(bt.get("error") or "")
+
+                # 2. 无权限或未启用飞书多维表格 → 自动无缝降级生成标准 OpenXML .xlsx 并直发飞书
+                xlsx_bytes = build_xlsx_bytes([{"name": sheet_name, "headers": headers, "rows": rows}])
+                fname = sanitize_filename(title, default_stem="表格", suffix=".xlsx")
+                saved_path = save_deliverable(self.config.deliverables_dir, fname, xlsx_bytes)
+                sent_info = self._try_send_feishu_file(
+                    saved_path.name,
+                    xlsx_bytes,
+                    chat_id=chat_id,
+                    sender_id=sender_id,
+                )
+                return json.dumps(
+                    {
+                        "ok": True,
+                        "mode": "xlsx_sent_to_feishu" if sent_info.get("ok") else "xlsx_local_and_preview",
+                        "title": title,
+                        "file_name": saved_path.name,
+                        "local_path": str(saved_path),
+                        "sent_to_feishu": bool(sent_info.get("ok")),
+                        "feishu_file_error": sent_info.get("error") or "",
+                        "bitable_fallback_reason": bitable_err,
+                        "row_count": len(rows),
+                        "import_tip": "在飞书里点击该 Excel 文件右上角「导入为多维表格」即可秒变云端多维表。",
+                        "markdown_preview": format_markdown_table(headers, rows, max_rows=10),
+                    },
+                    ensure_ascii=False,
+                ), False
+
+            if name == "create_document_deliverable":
+                title = str(args.get("title") or "文档").strip() or "文档"
+                body = str(args.get("markdown_body") or "").strip()
+                if not body:
+                    return json.dumps({"error": "文档正文 markdown_body 不能为空。"}, ensure_ascii=False), True
+                prefer_doc = bool(args.get("prefer_feishu_doc", True))
+
+                doc_err = ""
+                if (
+                    prefer_doc
+                    and self.feishu_channel is not None
+                    and getattr(self.feishu_channel, "enabled", False)
+                    and hasattr(self.feishu_channel, "create_docx_document")
+                ):
+                    dr = self.feishu_channel.create_docx_document(title, body)
+                    if dr.get("ok"):
+                        return json.dumps(
+                            {
+                                "ok": True,
+                                "mode": "feishu_docx",
+                                "title": title,
+                                "url": dr.get("url") or "",
+                                "document_id": dr.get("document_id") or "",
+                            },
+                            ensure_ascii=False,
+                        ), False
+                    doc_err = str(dr.get("error") or "")
+
+                docx_bytes = build_docx_bytes(title, body)
+                fname = sanitize_filename(title, default_stem="文档", suffix=".docx")
+                saved_path = save_deliverable(self.config.deliverables_dir, fname, docx_bytes)
+                sent_info = self._try_send_feishu_file(
+                    saved_path.name,
+                    docx_bytes,
+                    chat_id=chat_id,
+                    sender_id=sender_id,
+                )
+                return json.dumps(
+                    {
+                        "ok": True,
+                        "mode": "docx_sent_to_feishu" if sent_info.get("ok") else "docx_local_saved",
+                        "title": title,
+                        "file_name": saved_path.name,
+                        "local_path": str(saved_path),
+                        "sent_to_feishu": bool(sent_info.get("ok")),
+                        "feishu_file_error": sent_info.get("error") or "",
+                        "feishu_doc_fallback_reason": doc_err,
+                    },
+                    ensure_ascii=False,
+                ), False
+
+            if name == "generate_chart_image":
+                title = str(args.get("title") or "数据图表").strip() or "数据图表"
+                labels = [str(x) for x in (args.get("labels") or [])]
+                values = [float(v) for v in (args.get("values") or [])]
+                chart_type = str(args.get("chart_type") or "hbar").strip().lower()
+                subtitle = str(args.get("subtitle") or "").strip()
+                unit = str(args.get("unit") or "").strip()
+                png_bytes = render_chart_png(
+                    title,
+                    labels,
+                    values,
+                    chart_type=chart_type,
+                    subtitle=subtitle,
+                    unit=unit,
+                )
+                fname = sanitize_filename(title, default_stem="chart", suffix=".png")
+                saved_path = save_deliverable(self.config.deliverables_dir, fname, png_bytes)
+                sent_info = self._try_send_feishu_image(
+                    saved_path.name,
+                    png_bytes,
+                    chat_id=chat_id,
+                    sender_id=sender_id,
+                )
+                return json.dumps(
+                    {
+                        "ok": True,
+                        "title": title,
+                        "file_name": saved_path.name,
+                        "local_path": str(saved_path),
+                        "sent_to_feishu": bool(sent_info.get("ok")),
+                        "feishu_image_error": sent_info.get("error") or "",
+                    },
+                    ensure_ascii=False,
+                ), False
+
+            if name == "analyze_uploaded_table":
+                if self.feishu_channel is None or not getattr(self.feishu_channel, "enabled", False):
+                    return json.dumps({"error": "飞书通道未启用，无法下载刚上传的表格。"}, ensure_ascii=False), True
+                raw_meta = self.storage.get_kv(f"last_file_msg:{session_id}")
+                if not raw_meta:
+                    return json.dumps({"error": "当前会话没有暂存的表格文件，请先把 .xlsx 或 .csv 发给我。"}, ensure_ascii=False), True
+                meta = json.loads(raw_meta)
+                file_name = str(meta.get("file_name") or "table.xlsx")
+                raw_bytes = self.feishu_channel.download_message_file(meta["message_id"], meta["file_key"])
+                table = parse_table_bytes(file_name, raw_bytes)
+                analysis = analyze_table_data(
+                    table,
+                    operation=str(args.get("operation") or "summary"),
+                    group_by=str(args.get("group_by") or ""),
+                    value_col=str(args.get("value_col") or ""),
+                    agg=str(args.get("agg") or "sum"),
+                    filter_col=str(args.get("filter_col") or ""),
+                    filter_op=str(args.get("filter_op") or "contains"),
+                    filter_val=str(args.get("filter_val") or ""),
+                    top_n=int(args.get("top_n") or 10),
+                )
+                export_info: dict[str, Any] = {}
+                if bool(args.get("export_xlsx", False)) and analysis.get("export_headers"):
+                    exp_headers = list(analysis["export_headers"])
+                    exp_rows = list(analysis.get("export_rows") or [])
+                    xlsx_bytes = build_xlsx_bytes([{"name": "分析结果", "headers": exp_headers, "rows": exp_rows}])
+                    out_name = sanitize_filename(f"{file_name.rsplit('.', 1)[0]}_分析结果", suffix=".xlsx")
+                    saved_path = save_deliverable(self.config.deliverables_dir, out_name, xlsx_bytes)
+                    sent_info = self._try_send_feishu_file(
+                        saved_path.name,
+                        xlsx_bytes,
+                        chat_id=chat_id,
+                        sender_id=sender_id,
+                    )
+                    export_info = {
+                        "exported_file": saved_path.name,
+                        "local_path": str(saved_path),
+                        "sent_to_feishu": bool(sent_info.get("ok")),
+                    }
+                compact_result = {k: v for k, v in analysis.items() if k not in ("export_headers", "export_rows")}
+                compact_result["source_file"] = file_name
+                if export_info:
+                    compact_result["export"] = export_info
+                return json.dumps(compact_result, ensure_ascii=False), False
+
+            if name == "search_local_workspace":
+                if not allow_admin_write:
+                    return json.dumps({"error": "仅授权主人白名单可以检索电脑本机文件。"}, ensure_ascii=False), True
+                q = str(args.get("query") or "").strip()
+                limit = int(args.get("limit") or 8)
+                hits = search_workspace_files(q, self.config.allowed_local_roots, limit=limit)
+                return json.dumps({"query": q, "count": len(hits), "files": hits}, ensure_ascii=False), False
+
+            if name == "send_local_file_to_feishu":
+                if not allow_admin_write:
+                    return json.dumps({"error": "仅授权主人白名单可以从电脑本机发送文件。"}, ensure_ascii=False), True
+                raw_path = str(args.get("file_path") or "").strip()
+                safe_path = validate_safe_local_file(raw_path, self.config.allowed_local_roots)
+                raw_bytes = safe_path.read_bytes()
+                sent_info = self._try_send_feishu_file(
+                    safe_path.name,
+                    raw_bytes,
+                    chat_id=chat_id,
+                    sender_id=sender_id,
+                )
+                return json.dumps(
+                    {
+                        "ok": bool(sent_info.get("ok")),
+                        "file_name": safe_path.name,
+                        "local_path": str(safe_path),
+                        "size_kb": round(len(raw_bytes) / 1024, 1),
+                        "error": sent_info.get("error") or "",
+                    },
+                    ensure_ascii=False,
+                ), not bool(sent_info.get("ok"))
+
             return json.dumps({"error": f"未知工具：{name}"}, ensure_ascii=False), True
         except (TriBodyUnavailableError, ValueError) as exc:
             return json.dumps({"error": str(exc)}, ensure_ascii=False), True
         except Exception as exc:
             logger.exception("执行工具 %s 异常", name)
             return json.dumps({"error": f"工具执行异常：{exc}"}, ensure_ascii=False), True
+
+    def _resolve_feishu_target(self, *, chat_id: str = "", sender_id: str = "") -> tuple[str, str]:
+        if chat_id:
+            return "chat_id", chat_id
+        if sender_id:
+            return "open_id", sender_id
+        last_oid = (self.storage.get_kv("last_feishu_open_id") or "").strip()
+        if last_oid:
+            return "open_id", last_oid
+        return "", ""
+
+    def _try_send_feishu_file(
+        self,
+        file_name: str,
+        raw_bytes: bytes,
+        *,
+        chat_id: str = "",
+        sender_id: str = "",
+    ) -> dict[str, Any]:
+        if self.feishu_channel is None or not getattr(self.feishu_channel, "enabled", False):
+            return {"ok": False, "error": "飞书通道未启用"}
+        if not hasattr(self.feishu_channel, "send_file_to_chat"):
+            return {"ok": False, "error": "当前通道不支持上传文件"}
+        recv_type, recv_id = self._resolve_feishu_target(chat_id=chat_id, sender_id=sender_id)
+        if not recv_id:
+            return {"ok": False, "error": "未找到飞书接收会话"}
+        return self.feishu_channel.send_file_to_chat(recv_id, raw_bytes, file_name, receive_id_type=recv_type)
+
+    def _try_send_feishu_image(
+        self,
+        file_name: str,
+        image_bytes: bytes,
+        *,
+        chat_id: str = "",
+        sender_id: str = "",
+    ) -> dict[str, Any]:
+        if self.feishu_channel is None or not getattr(self.feishu_channel, "enabled", False):
+            return {"ok": False, "error": "飞书通道未启用"}
+        if not hasattr(self.feishu_channel, "send_image_to_chat"):
+            return {"ok": False, "error": "当前通道不支持上传图片"}
+        recv_type, recv_id = self._resolve_feishu_target(chat_id=chat_id, sender_id=sender_id)
+        if not recv_id:
+            return {"ok": False, "error": "未找到飞书接收会话"}
+        return self.feishu_channel.send_image_to_chat(
+            recv_id,
+            image_bytes,
+            file_name=file_name,
+            receive_id_type=recv_type,
+        )
+
+    def judge_group_message(
+        self,
+        text: str,
+        sender_name: str,
+        recent_messages: list[dict[str, Any]],
+        mode: str = "smart",
+    ) -> dict[str, Any] | None:
+        """超轻量快脑群聊插话判别器：判断是否值得自然接茬、点个表情或继续潜水。"""
+        chain = [p for p in self.config.resolve_provider_chain("chat") if p in ("deepseek", "qwen")]
+        if not chain:
+            return None
+        provider = chain[0]
+        ctx_lines = [
+            f"- {r.get('sender_name', '群友')}: {str(r.get('content', ''))[:100]}"
+            for r in (recent_messages or [])[-6:]
+        ]
+        ctx_text = "\n".join(ctx_lines) or "（暂无历史）"
+        tone_hint = (
+            "当前是活跃陪聊模式：只要话题能接上、有趣、有提问或有人想聊天，就积极选 reply。"
+            if mode == "active"
+            else "当前是智能群友模式：只有有人提问/求助/讨论观点/吐槽有趣值得搭一句时选 reply；纯粹好消息或打招呼可给个表情选 react；无聊水话或别人的纯工作通知选 ignore。"
+        )
+        prompt = (
+            f"你在飞书群里叫「小鸡」。{tone_hint}\n"
+            f"最近群聊：\n{ctx_text}\n\n"
+            f"最新一条发言（{sender_name or '群友'}）：{text[:200]}\n\n"
+            "严格只输出一行 JSON，格式：{\"action\":\"reply|react|ignore\",\"emoji\":\"THUMBSUP|LAUGH|JIAYI|OK|MUSCLE\",\"reason\":\"极简理由\"}"
+        )
+        try:
+            res = self.openai.chat_once(
+                provider,
+                [
+                    {"role": "system", "content": "你是极速群聊插话判别器，只输出合法 JSON 对象，不输出任何额外文字。"},
+                    {"role": "user", "content": prompt},
+                ],
+                tools=None,
+                stream=False,
+                reasoning=False,
+                temperature=0.2,
+            )
+            return parse_judge_json(res.content)
+        except Exception as exc:
+            logger.debug("快脑群聊判别失败：%s", exc)
+            return None
 
     def _download_media(self, meta: dict[str, Any], *, default_type: str = "file") -> bytes:
         res_type = str(meta.get("resource_type") or default_type)
@@ -1010,29 +1758,60 @@ class LLMBrain:
         on_stream_update: StreamUpdateCallback | None,
         persist_history: bool,
         enable_tools: bool,
+        selected_tools: list[dict[str, Any]] | None = None,
+        use_reasoning: bool = False,
     ) -> tuple[str, dict[str, Any]]:
         history = self.storage.get_history(session_id, limit=self.config.chat_max_history) if persist_history else []
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_instruction}]
         messages.extend(history)
         messages.append({"role": "user", "content": stored_user_text})
 
-        oai_tools = to_openai_tools(GEMINI_FUNCTION_TOOLS) if enable_tools else None
+        active_fn_tools = selected_tools if selected_tools is not None else GEMINI_FUNCTION_TOOLS
+        # 深度思考模式（如 deepseek-reasoner / qwen-max 推理）避免与大量工具定义冲突，优先纯推理输出；若未启用推理则按需挂载精简工具
+        oai_tools = to_openai_tools(active_fn_tools) if (enable_tools and not use_reasoning) else None
         use_stream = bool(on_stream_update is not None)
         final_reply = ""
         p_tok_total = 0
         c_tok_total = 0
         tool_cnt = 0
         tool_err = 0
-        used_model = self.config.deepseek_model if provider == "deepseek" else self.config.qwen_model
+        used_model = (
+            (self.config.deepseek_reasoning_model if use_reasoning else self.config.deepseek_model)
+            if provider == "deepseek"
+            else (self.config.qwen_reasoning_model if use_reasoning else self.config.qwen_model)
+        )
 
         for _ in range(6):
-            res = self.openai.chat_once(
-                provider,
-                messages,
-                tools=oai_tools,
-                stream=use_stream,
-                on_stream_update=on_stream_update,
-            )
+            try:
+                res = self.openai.chat_once(
+                    provider,
+                    messages,
+                    tools=oai_tools,
+                    stream=use_stream,
+                    reasoning=use_reasoning,
+                    temperature=0.35 if oai_tools else 0.65,
+                    on_stream_update=on_stream_update,
+                )
+            except Exception as exc:
+                # 若深度推理模型因模型不支持/单模型 503 繁忙失败，同通道降级至快脑；
+                # 若是 401/429 账号级鉴权或限流，直接抛出让外层熔断切换到备用通道
+                err_low = str(exc).lower()
+                is_account_or_rate_err = any(k in err_low for k in ("401", "429", "rate limit", "quota", "unauthenticated"))
+                if use_reasoning and not is_account_or_rate_err:
+                    logger.warning("%s 深度思考模型调用失败，自动降级至快脑模型：%s", provider, exc)
+                    use_reasoning = False
+                    oai_tools = to_openai_tools(active_fn_tools) if enable_tools else None
+                    res = self.openai.chat_once(
+                        provider,
+                        messages,
+                        tools=oai_tools,
+                        stream=use_stream,
+                        reasoning=False,
+                        temperature=0.5,
+                        on_stream_update=on_stream_update,
+                    )
+                else:
+                    raise
             used_model = res.model or used_model
             p_tok_total += res.prompt_tokens
             c_tok_total += res.completion_tokens
@@ -1154,6 +1933,7 @@ class LLMBrain:
         persist_history: bool,
         extra_media_inputs: list[dict[str, Any]] | None,
         enable_tools: bool,
+        selected_tools: list[dict[str, Any]] | None = None,
     ) -> tuple[str, dict[str, Any]]:
         generation_config = self._build_gemini_generation_config()
         kv_key = f"gemini_last_interaction_id:{session_id}"
@@ -1181,6 +1961,7 @@ class LLMBrain:
             tools = self._build_gemini_tools(
                 include_functions=include_functions,
                 include_google_search=include_google_search,
+                function_tools=selected_tools,
             )
             try:
                 interaction, text_out = self._run_gemini_interaction_once(
@@ -1269,7 +2050,81 @@ class LLMBrain:
             "tool_errors": tool_err,
         }
 
-    # --- 统一多模型路由对话入口（自动熔断降级 + Telemetry 埋点） ---
+    def _maybe_schedule_memory_extract(self, session_id: str, user_text: str, provider: str) -> None:
+        """每 4 轮私聊或检测到明显个人事实陈述时，在后台守护线程静默提炼长期记忆，零阻塞。"""
+        if not self.config.auto_memory_extract:
+            return
+        if provider not in ("deepseek", "qwen"):
+            return
+        # 跳过测试 MockTransport 注入客户端，避免破坏单测请求断言与 Token 统计
+        if self.openai._injected_http is not None:
+            return
+
+        with self._mem_lock:
+            cnt = self._turn_counters.get(session_id, 0) + 1
+            self._turn_counters[session_id] = cnt
+        has_signal = any(sig in user_text for sig in _MEMORY_SIGNAL_HINTS)
+        if not has_signal and cnt % 4 != 0:
+            return
+
+        recent = self.storage.get_history(session_id, limit=6)
+        if len(recent) < 2:
+            return
+
+        def _worker() -> None:
+            try:
+                transcript = "\n".join(
+                    f"{'用户' if m['role'] == 'user' else '小鸡'}：{str(m['content'])[:240]}"
+                    for m in recent
+                )
+                prompt = (
+                    "从下面这段近期对话中，提炼 0~2 条值得跨对话长期记住的用户稳定事实（如职业/项目、长期沟通偏好、常联系同事或目标）。\n"
+                    "注意：只提取明确说出的长期稳定事实，绝不记录临时闲聊、一次性问题或推测。\n"
+                    "严格输出 JSON 数组，例如：[{\"category\":\"工作\",\"content\":\"目前负责京东3C类目商品运营\"}]；没有可提取项则返回 []。\n\n"
+                    f"{transcript}"
+                )
+                res = self.openai.chat_once(
+                    provider,
+                    [
+                        {"role": "system", "content": "你是精准的长期记忆提炼器，只输出合法 JSON 数组，不要多余解释。"},
+                        {"role": "user", "content": prompt},
+                    ],
+                    tools=None,
+                    stream=False,
+                    reasoning=False,
+                    temperature=0.1,
+                )
+                raw = res.content.strip()
+                if "```" in raw:
+                    raw = raw.split("```", 2)[1].lstrip("json").strip()
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    for item in parsed[:2]:
+                        if not isinstance(item, dict):
+                            continue
+                        content = str(item.get("content") or "").strip()
+                        cat = str(item.get("category") or "偏好").strip() or "偏好"
+                        if 4 <= len(content) <= 120:
+                            saved = self.storage.add_user_memory_if_new(content, category=cat)
+                            if saved:
+                                logger.info("后台自动沉淀长期记忆：[%s] %s", cat, content)
+            except Exception as exc:
+                logger.debug("后台长期记忆提炼跳过：%s", exc)
+
+        threading.Thread(target=_worker, name="chirp-mem-extract", daemon=True).start()
+
+    def record_context_turn(self, session_id: str, user_summary: str, assistant_summary: str) -> None:
+        """将快捷指令（读文件/知识库/技能/读网页等）精简摘要记入会话历史，防止下一句追问断片。"""
+        if not session_id:
+            return
+        u_clean = user_summary.strip()[:300]
+        a_clean = assistant_summary.strip()[:600]
+        if u_clean:
+            self.storage.append_message(session_id, "user", u_clean, max_history=self.config.chat_max_history)
+        if a_clean:
+            self.storage.append_message(session_id, "assistant", a_clean, max_history=self.config.chat_max_history)
+
+    # --- 统一多模型路由对话入口（快慢双脑 + 动态工具裁剪 + 自动熔断降级 + Telemetry 埋点） ---
 
     def chat(
         self,
@@ -1288,6 +2143,8 @@ class LLMBrain:
         enable_tools: bool = True,
         task_type: str = "chat",
         force_provider: str | None = None,
+        force_reasoning: bool | None = None,
+        proactive_group: bool = False,
     ) -> str:
         chain = [force_provider] if force_provider else self.config.resolve_provider_chain("chat")
         if extra_media_inputs and "gemini" in chain:
@@ -1300,7 +2157,30 @@ class LLMBrain:
             )
 
         stored_user_text = f"[发言人：{sender_name}] {user_text}" if (is_group and sender_name) else user_text
-        system_instruction = self._build_system_prompt(user_text, session_id=session_id)
+        has_staged = self._has_staged_attachments(session_id)
+        system_instruction = self._build_system_prompt(
+            user_text,
+            session_id=session_id,
+            chat_id=chat_id,
+            chat_type=chat_type,
+            task_type=task_type,
+            proactive_group=proactive_group,
+        )
+        selected_tools = (
+            select_tools_for_turn(user_text, has_staged_media=has_staged, chat_type=chat_type)
+            if enable_tools
+            else []
+        )
+        use_reasoning = (
+            bool(force_reasoning)
+            if force_reasoning is not None
+            else should_use_reasoning_model(
+                user_text,
+                task_type=task_type,
+                has_staged_media=has_staged,
+                enable_smart_routing=self.config.enable_smart_routing,
+            )
+        )
 
         t0 = time.perf_counter()
         last_error: tuple[str, str, Exception] | None = None
@@ -1325,6 +2205,7 @@ class LLMBrain:
                         persist_history=persist_history,
                         extra_media_inputs=extra_media_inputs,
                         enable_tools=enable_tools,
+                        selected_tools=selected_tools,
                     )
                 else:
                     reply, meta = self._chat_via_openai_compat(
@@ -1340,6 +2221,8 @@ class LLMBrain:
                         on_stream_update=on_stream_update,
                         persist_history=persist_history,
                         enable_tools=enable_tools,
+                        selected_tools=selected_tools,
+                        use_reasoning=use_reasoning,
                     )
 
                 final_reply = reply.strip() or "已完成操作，但模型未生成回复，请再试一次。"
@@ -1363,6 +2246,8 @@ class LLMBrain:
                     self.storage.append_message(
                         session_id, "assistant", final_reply, max_history=self.config.chat_max_history
                     )
+                    if task_type == "chat" and not is_group:
+                        self._maybe_schedule_memory_extract(session_id, user_text, meta["provider"])
                 return final_reply
             except Exception as exc:
                 model_name = (

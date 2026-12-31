@@ -146,6 +146,7 @@ class BotStorage:
                     title TEXT NOT NULL,
                     chunk_index INTEGER NOT NULL,
                     content TEXT NOT NULL,
+                    embedding TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_knowledge_source
@@ -176,6 +177,12 @@ class BotStorage:
                 );
                 """
             )
+            # 无损向后迁移：为老版本 knowledge_chunks 表补充 embedding 列
+            kc_cols = {
+                str(r["name"]) for r in cur.execute("PRAGMA table_info(knowledge_chunks)").fetchall()
+            }
+            if "embedding" not in kc_cols:
+                cur.execute("ALTER TABLE knowledge_chunks ADD COLUMN embedding TEXT NOT NULL DEFAULT ''")
             self._conn.commit()
 
     def close(self) -> None:
@@ -459,6 +466,17 @@ class BotStorage:
                 }
                 for r in rows
             ]
+
+    def get_known_user_name(self, open_id: str) -> str:
+        oid = open_id.strip()
+        if not oid:
+            return ""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT name FROM known_users WHERE open_id = ?",
+                (oid,),
+            ).fetchone()
+            return str(row["name"]).strip() if row else ""
 
     # --- 定时提醒与定时群发 ---
 
@@ -793,7 +811,26 @@ class BotStorage:
             self._conn.commit()
             return cur.rowcount > 0
 
-    # --- 轻量知识库分块存储（RAG） ---
+    def add_user_memory_if_new(self, content: str, category: str = "偏好") -> dict[str, Any] | None:
+        """去重写入长期记忆（避免后台自动提炼反复存入相同事实）。"""
+        clean = content.strip()
+        if not clean:
+            return None
+        norm = "".join(clean.lower().split())
+        existing = self.list_user_memories(limit=60)
+        for item in existing:
+            old_norm = "".join(str(item["content"]).lower().split())
+            if not old_norm:
+                continue
+            if norm == old_norm or norm in old_norm or old_norm in norm:
+                return None
+            # 字符集重叠度超过 75% 视为高度重复
+            s1, s2 = set(norm), set(old_norm)
+            if s1 and s2 and (len(s1 & s2) / max(len(s1), len(s2))) >= 0.78:
+                return None
+        return self.add_user_memory(clean, category=category)
+
+    # --- 轻量知识库分块存储（RAG，支持 BM25 + 语义向量混合检索） ---
 
     def upsert_knowledge_chunks(
         self,
@@ -801,7 +838,10 @@ class BotStorage:
         source_id: str,
         title: str,
         chunks: list[str],
+        embeddings: list[list[float]] | None = None,
     ) -> int:
+        import json as _json
+
         now = _local_now()
         with self._lock:
             self._conn.execute(
@@ -813,12 +853,15 @@ class BotStorage:
                 clean = chunk.strip()
                 if not clean:
                     continue
+                emb_str = ""
+                if embeddings and (idx - 1) < len(embeddings) and embeddings[idx - 1]:
+                    emb_str = _json.dumps(embeddings[idx - 1], separators=(",", ":"))
                 self._conn.execute(
                     """
-                    INSERT INTO knowledge_chunks (source_type, source_id, title, chunk_index, content, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO knowledge_chunks (source_type, source_id, title, chunk_index, content, embedding, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (source_type, str(source_id), title.strip() or source_id, idx, clean, now),
+                    (source_type, str(source_id), title.strip() or source_id, idx, clean, emb_str, now),
                 )
                 inserted += 1
             self._conn.commit()
@@ -837,7 +880,7 @@ class BotStorage:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT id, source_type, source_id, title, chunk_index, content, created_at
+                SELECT id, source_type, source_id, title, chunk_index, content, embedding, created_at
                 FROM knowledge_chunks
                 ORDER BY id DESC
                 LIMIT ?
@@ -852,6 +895,7 @@ class BotStorage:
                     "title": str(r["title"]),
                     "chunk_index": int(r["chunk_index"]),
                     "content": str(r["content"]),
+                    "embedding": str(r["embedding"] or ""),
                     "created_at": str(r["created_at"]),
                 }
                 for r in rows
@@ -1047,3 +1091,33 @@ class BotStorage:
             "bookmarks": bookmarks,
             "group_messages": group_msgs,
         }
+
+    # --- 群聊免 @ 活跃模式与机器人发出消息追踪（用于识别引用回复小鸡） ---
+
+    def get_group_mode(self, chat_id: str, default: str = "smart") -> str:
+        cid = (chat_id or "").strip()
+        if not cid:
+            return default
+        saved = (self.get_kv(f"group_mode:{cid}") or "").strip().lower()
+        return saved if saved in ("smart", "active", "mention_only") else default
+
+    def set_group_mode(self, chat_id: str, mode: str) -> None:
+        cid = (chat_id or "").strip()
+        if not cid:
+            return
+        clean_mode = (mode or "smart").strip().lower()
+        if clean_mode not in ("smart", "active", "mention_only"):
+            clean_mode = "smart"
+        self.set_kv(f"group_mode:{cid}", clean_mode)
+
+    def record_bot_message_id(self, message_id: str, chat_id: str = "") -> None:
+        mid = (message_id or "").strip()
+        if not mid:
+            return
+        self.mark_event(f"feishu_bot_msg:{mid}", category=f"bot_sent:{chat_id[:32]}")
+
+    def is_bot_message_id(self, message_id: str) -> bool:
+        mid = (message_id or "").strip()
+        if not mid:
+            return False
+        return self.has_event(f"feishu_bot_msg:{mid}")

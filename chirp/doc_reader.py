@@ -147,18 +147,18 @@ def _extract_pdf(raw: bytes, max_pages: int = 40) -> str:
     return "\n\n".join(pages)
 
 
-def extract_document_text(file_name: str, raw_bytes: bytes, max_chars: int = 8000) -> str:
-    """根据扩展名提取文件正文文本并安全截断。"""
+def extract_document_full_text(file_name: str, raw_bytes: bytes, max_chars: int = 120000) -> str:
+    """提取文档尽量完整的正文（上限 12 万字），供本地 RAG 知识库全量分块索引使用。"""
     if len(raw_bytes) > MAX_FILE_BYTES:
         raise ValueError("文件超过 20 MB 上限，暂不支持直接解析。")
 
     ext = Path(file_name).suffix.lower()
     if ext == ".pdf":
-        text = _extract_pdf(raw_bytes)
+        text = _extract_pdf(raw_bytes, max_pages=120)
     elif ext == ".docx":
         text = _extract_docx(raw_bytes)
     elif ext == ".xlsx":
-        text = _extract_xlsx(raw_bytes)
+        text = _extract_xlsx(raw_bytes, max_rows=1000)
     elif ext in TEXT_EXTENSIONS or not ext:
         text = _decode_text_bytes(raw_bytes)
     else:
@@ -170,5 +170,16 @@ def extract_document_text(file_name: str, raw_bytes: bytes, max_chars: int = 800
     if not cleaned:
         return "（未能从该文件中提取到可读文本，可能是纯扫描图片型 PDF 或空文件）"
     if len(cleaned) > max_chars:
-        return cleaned[:max_chars].rstrip() + "\n\n……（文件内容较长，已截断）"
+        return cleaned[:max_chars].rstrip()
+    return cleaned
+
+
+def extract_document_text(file_name: str, raw_bytes: bytes, max_chars: int = 8000) -> str:
+    """根据扩展名提取文件正文文本并安全截断（截断时明确告知总字数与 RAG 索引能力）。"""
+    cleaned = extract_document_full_text(file_name, raw_bytes, max_chars=max(max_chars, 120000))
+    if len(cleaned) > max_chars:
+        return (
+            cleaned[:max_chars].rstrip()
+            + f"\n\n……（文档全文共约 {len(cleaned)} 字，此处展示前 {max_chars} 字；全文已分块写入本地知识库，可调用 search_knowledge_base 查后半段细节）"
+        )
     return cleaned
