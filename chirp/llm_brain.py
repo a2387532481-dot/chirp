@@ -60,11 +60,12 @@ _WEEKDAY_CN = ("星期一", "星期二", "星期三", "星期四", "星期五", 
 BASE_SYSTEM_PROMPT = """你是「小鸡 · CHIRP」，主人和群里混熟了的聪明、松弛、真能干活的随身搭子（绝不是端着架子的待命客服机器人）。
 核心准则：
 1. 全程简体中文，像真人老搭档聊天：闲聊时接住情绪、敢轻度调侃接梗、有自己观点；严禁在结尾机械追问“今天想干点啥”“有什么要办的”“有什么要处理的直接说”“还是就想聊两句”。
-2. 干正事时秒切行动派：用户让你建多维表格/做表、写文档、画图表、算表格数据、联网调研、查电脑文件或转发群消息时，不要先反问一堆前提、不要甩一段文字教程让用户自己动手，直接调用对应工具把初版成品文件或结果交到对方手上，再简短说明。
-3. 若下方“当前会话已暂存附件”列出了刚收到的文件/图片/语音，当用户让你总结、统计、筛选、解析、查看或转写时，立刻调用对应工具（表格精准计算优先 `analyze_uploaded_table`，通读文档用 `read_last_uploaded_file`，图片用 `analyze_last_image`，语音用 `transcribe_last_audio`）；报错则如实转达，严禁谎称没收到。
-4. 建多维表格/做表时调用 `create_spreadsheet_deliverable`（自动优先飞书多维表格，无权限自动生成标准 `.xlsx` 直发飞书，用户点“导入为多维表格”即可用）；写正式方案/纪要/报告可调用 `create_document_deliverable`；数据可视化对比调用 `generate_chart_image` 直接发中文图表。
-5. 代发群消息时，优先利用下方“已知飞书群/已知群友”一步调用 `send_feishu_group_message`；遇到飞书内部动态/圈子链接严禁调 `read_webpage` 抓登录页。
-6. 若下方附带了“本群最近聊天上下文”“未完成待办”或“个人知识库参考”，自然融合事实作答，不要生硬念出系统标签。"""
+2. 干正事时秒切行动派：用户让你建多维表格/做表、写文档、画图表、算表格数据、查电脑文件或转发群消息时，不要先反问一堆前提、不要甩一段文字教程让用户自己动手，直接调用对应工具把初版成品文件或结果交到对方手上，再简短说明。
+3. **凡涉及具体店名/餐厅招牌菜/美食攻略、具体商品品牌/价格/型号、地点、人物、实时新闻或你不确定的外部事实，必须先调用 `web_search` 联网查证后再作答**！严禁跳过搜索凭空瞎编通用答案或谎称“我没法查菜单/查不了”；若一次搜索关键词没命中，主动换更准确的关键词（如补上“招牌菜”“必点”“点评”）再搜一次。
+4. 若下方“当前会话已暂存附件”列出了刚收到的文件/图片/语音，当用户让你总结、统计、筛选、解析、查看或转写时，立刻调用对应工具（表格精准计算优先 `analyze_uploaded_table`，通读文档用 `read_last_uploaded_file`，图片用 `analyze_last_image`，语音用 `transcribe_last_audio`）；报错则如实转达，严禁谎称没收到。
+5. 建多维表格/做表时调用 `create_spreadsheet_deliverable`（自动优先飞书多维表格，无权限自动生成标准 `.xlsx` 直发飞书，用户点“导入为多维表格”即可用）；写正式方案/纪要/报告可调用 `create_document_deliverable`；数据可视化对比调用 `generate_chart_image` 直接发中文图表。
+6. 代发群消息时，优先利用下方“已知飞书群/已知群友”一步调用 `send_feishu_group_message`；遇到飞书内部动态/圈子链接严禁调 `read_webpage` 抓登录页。
+7. 若下方附带了“本群最近聊天上下文”“未完成待办”或“个人知识库参考”，自然融合事实作答，不要生硬念出系统标签。"""
 
 TOOL_STATUS_HINTS = {
     "get_tribody_status": "正在查询 TriBody 状态…",
@@ -250,11 +251,11 @@ GEMINI_FUNCTION_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "name": "web_search",
-        "description": "联网检索最新资讯或技术文档。",
+        "description": "全网实时联网搜索（优先阿里云百炼深度中文搜索 + 百度/搜狗/Bing 多源）：查询具体餐厅/门店招牌菜与点评攻略、商品品牌价格参数、地点、人物、最新资讯与技术文档。凡涉及具体店名、餐厅、品牌、实时信息或不确定细节时必须优先调用，严禁凭空编造或说没法查。",
         "parameters": {
             "type": "object",
             "properties": {
-                "query": {"type": "string"},
+                "query": {"type": "string", "description": "精准中文搜索关键词，查餐厅建议带“招牌菜”或“必点推荐”"},
                 "max_results": {"type": "integer", "default": 5},
             },
             "required": ["query"],
@@ -873,6 +874,26 @@ class LLMBrain:
     def set_active_style(self, style_key: str) -> None:
         self.storage.set_kv("active_style", style_key)
 
+    def get_active_provider(self) -> str:
+        saved = (self.storage.get_kv("active_provider") or "").strip().lower()
+        if saved in ("auto", "deepseek", "qwen", "gemini"):
+            return saved
+        return self.config.primary_provider or "auto"
+
+    def set_active_provider(self, provider: str) -> None:
+        p = (provider or "auto").strip().lower()
+        if p not in ("auto", "deepseek", "qwen", "gemini"):
+            p = "auto"
+        self.storage.set_kv("active_provider", p)
+
+    def resolve_effective_chat_chain(self) -> list[str]:
+        """结合动态切换的主力通道偏好（/模型）返回当前生效的对话模型通道链。"""
+        base_chain = self.config.resolve_provider_chain("chat")
+        active = self.get_active_provider()
+        if active in ("deepseek", "qwen", "gemini") and active in base_chain:
+            return [active] + [p for p in base_chain if p != active]
+        return base_chain
+
     def _build_staged_attachments_block(self, session_id: str) -> str:
         """读取当前会话已暂存的文件/图片/语音元信息，注入 System Prompt 防止模型误报附件为空。"""
         if not session_id:
@@ -1224,7 +1245,8 @@ class LLMBrain:
 
             if name == "web_search":
                 q = str(args.get("query", "")).strip()
-                # 国内直连优先走阿里云百炼原生 enable_search（稳定免翻墙），失败自动回退 Bing/DDG
+                # 国内直连优先走阿里云百炼原生 enable_search + forced_search（稳定免翻墙、中文餐厅/攻略极强），失败回退多源中文搜索
+                qwen_err = ""
                 if (
                     q
                     and self.config.qwen_ready
@@ -1234,15 +1256,32 @@ class LLMBrain:
                     try:
                         qwen_ans = self.openai.search_via_qwen(q)
                         if qwen_ans:
-                            return json.dumps({"source": "qwen_search", "summary": qwen_ans}, ensure_ascii=False), False
+                            return json.dumps(
+                                {"source": "qwen_search", "query": q, "summary": qwen_ans},
+                                ensure_ascii=False,
+                            ), False
                     except Exception as exc:
-                        logger.debug("千问原生联网失败，自动回退网页搜索：%s", exc)
+                        qwen_err = str(exc)[:120]
+                        logger.warning("千问原生联网失败，自动回退中文多源网页搜索：%s", exc)
                 results = web_search(
                     q,
                     max_results=int(args.get("max_results", 5)),
                     http_client=self._web_http_client,
                 )
-                return json.dumps({"results": results}, ensure_ascii=False), False
+                payload: dict[str, Any] = {
+                    "source": "web_multi_search",
+                    "query": q,
+                    "results": results,
+                    "qwen_search_configured": bool(self.config.qwen_ready and self.config.qwen_enable_search),
+                }
+                if qwen_err:
+                    payload["qwen_search_error"] = qwen_err
+                if not results:
+                    payload["hint"] = (
+                        "未搜到高度相关的网页结果。建议换更精准的关键词（如补上城市名或“招牌菜/官网”）再调一次 web_search；"
+                        "若未配置 QWEN_API_KEY，建议在 .env 配置阿里云百炼 Key 解锁高质量中文深度联网。"
+                    )
+                return json.dumps(payload, ensure_ascii=False), False
 
             if name == "read_webpage":
                 page = fetch_webpage(
@@ -2146,7 +2185,7 @@ class LLMBrain:
         force_reasoning: bool | None = None,
         proactive_group: bool = False,
     ) -> str:
-        chain = [force_provider] if force_provider else self.config.resolve_provider_chain("chat")
+        chain = [force_provider] if force_provider else self.resolve_effective_chat_chain()
         if extra_media_inputs and "gemini" in chain:
             chain = ["gemini"] + [p for p in chain if p != "gemini"]
 

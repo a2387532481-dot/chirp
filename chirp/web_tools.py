@@ -157,12 +157,144 @@ def parse_bing_html(page_html: str, max_results: int = 5) -> list[dict[str, str]
     return results
 
 
+_DICT_NOISE_HINTS = (
+    "新华字典",
+    "汉语字典",
+    "在线字典",
+    "汉典",
+    "字的意思",
+    "组词",
+    "笔顺",
+    "拼音",
+    "部首",
+    "欧模网",
+)
+_DICT_QUERY_HINTS = ("字典", "词典", "拼音", "部首", "笔顺", "组词", "什么意思", "怎么读")
+
+
+def parse_baidu_html(page_html: str, max_results: int = 5) -> list[dict[str, str]]:
+    """解析百度搜索结果页（中文餐厅/本地生活/攻略高召回）。"""
+    results: list[dict[str, str]] = []
+    seen_titles: set[str] = set()
+    # 匹配常见百度结果容器
+    blocks = re.findall(
+        r'<div[^>]+class="[^"]*(?:c-container|result)[^"]*"[^>]*>(.*?)</div>\s*(?=<div[^>]+class="[^"]*(?:c-container|result)|$)',
+        page_html,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if not blocks:
+        blocks = re.findall(r"<h3[^>]*>.*?</h3>.*?(?=<h3|$)", page_html, flags=re.IGNORECASE | re.DOTALL)
+
+    for block in blocks:
+        link = re.search(r'<h3[^>]*>\s*<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', block, flags=re.IGNORECASE | re.DOTALL)
+        if not link:
+            continue
+        href = html.unescape(link.group(1)).strip()
+        title = _strip_tags(link.group(2))
+        if not title or title in seen_titles:
+            continue
+        if href.startswith("/"):
+            href = "https://www.baidu.com" + href
+        if not href.startswith(("http://", "https://")):
+            continue
+        body_no_h3 = re.sub(r"<h3[^>]*>.*?</h3>", "", block, count=1, flags=re.IGNORECASE | re.DOTALL)
+        snippet = _strip_tags(body_no_h3)[:220]
+        seen_titles.add(title)
+        results.append({"title": title, "url": href, "snippet": snippet})
+        if len(results) >= max_results:
+            break
+    return results
+
+
+def parse_sogou_html(page_html: str, max_results: int = 5) -> list[dict[str, str]]:
+    """解析搜狗搜索结果页（覆盖中文点评、知乎与微信文章）。"""
+    results: list[dict[str, str]] = []
+    seen_titles: set[str] = set()
+    blocks = re.findall(
+        r'<div[^>]+class="[^"]*(?:vrwrap|rb)[^"]*"[^>]*>(.*?)</div>\s*(?=<div[^>]+class="[^"]*(?:vrwrap|rb)|$)',
+        page_html,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    for block in blocks:
+        link = re.search(r'<h3[^>]*>.*?<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', block, flags=re.IGNORECASE | re.DOTALL)
+        if not link:
+            continue
+        href = html.unescape(link.group(1)).strip()
+        title = _strip_tags(link.group(2))
+        if not title or title in seen_titles:
+            continue
+        if href.startswith("/"):
+            href = "https://www.sogou.com" + href
+        if not href.startswith(("http://", "https://")):
+            continue
+        snip_m = re.search(r'<p[^>]*>(.*?)</p>', block, flags=re.IGNORECASE | re.DOTALL)
+        snippet = _strip_tags(snip_m.group(1))[:220] if snip_m else ""
+        seen_titles.add(title)
+        results.append({"title": title, "url": href, "snippet": snippet})
+        if len(results) >= max_results:
+            break
+    return results
+
+
+def filter_search_results(query: str, items: list[dict[str, str]]) -> list[dict[str, str]]:
+    """剔除中文单字拆词导致的字典/词典等明显噪音结果，防止“欧记大排档 -> 欧字字典”式跑偏。"""
+    if not items:
+        return []
+    q = (query or "").strip()
+    q_low = q.lower()
+    is_dict_query = any(h in q_low for h in _DICT_QUERY_HINTS)
+
+    # 提取中文连续词组（>=2字）与英文/数字词元用于基础相关性验证
+    cjk_runs = re.findall(r"[\u4e00-\u9fff]{2,}", q)
+    en_tokens = [t.lower() for t in re.findall(r"[A-Za-z0-9]{2,}", q)]
+    # 拆 2-gram 词片以便容错匹配（如“欧记大排档” -> “欧记”、“排档”、“大排档”）
+    key_grams: list[str] = []
+    for run in cjk_runs:
+        if len(run) <= 4:
+            key_grams.append(run)
+        if len(run) >= 2:
+            key_grams.append(run[:2])
+            key_grams.append(run[-2:])
+
+    cleaned: list[dict[str, str]] = []
+    for item in items:
+        title = str(item.get("title") or "")
+        snippet = str(item.get("snippet") or "")
+        hay = f"{title} {snippet}".lower()
+        if not is_dict_query and any(noise in hay for noise in _DICT_NOISE_HINTS):
+            continue
+        cleaned.append(item)
+
+    if not cleaned:
+        return []
+
+    # 若查询包含明确中文专名（>=3字），检查是否至少有一条结果命中核心 2-gram，避免全盘跑偏
+    if len(cjk_runs) > 0 and max(len(r) for r in cjk_runs) >= 3 and key_grams:
+        matched = [
+            it for it in cleaned
+            if any(g.lower() in f"{it.get('title', '')} {it.get('snippet', '')}".lower() for g in key_grams)
+        ]
+        if matched:
+            return matched
+        # 若结果一条核心词片都没命中，判定整批结果跑偏，触发换源重搜
+        return []
+
+    if en_tokens:
+        matched_en = [
+            it for it in cleaned
+            if any(tok in f"{it.get('title', '')} {it.get('snippet', '')}".lower() for tok in en_tokens)
+        ]
+        if matched_en:
+            return matched_en
+    return cleaned
+
+
 def web_search(
     query: str,
     max_results: int = 5,
     http_client: httpx.Client | None = None,
 ) -> list[dict[str, str]]:
-    """执行免费联网搜索（DuckDuckGo + Bing 双源容错，自动复用系统代理）。"""
+    """执行免费联网搜索（中文多源聚合：百度 + 搜狗 + Bing 精准词 + DuckDuckGo 容错 + 垃圾词典过滤）。"""
     q = query.strip()
     if not q:
         raise ValueError("搜索关键词不能为空。")
@@ -170,23 +302,59 @@ def web_search(
     headers = {"User-Agent": _USER_AGENT, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}
 
     def _run(client: httpx.Client) -> list[dict[str, str]]:
-        # 1. 国内直连优先尝试 Bing 中文（避免无代理环境 DuckDuckGo 长时间超时）
-        try:
-            resp = client.get(
-                "https://cn.bing.com/search",
-                params={"q": q, "setlang": "zh-Hans"},
-                headers=headers,
-                follow_redirects=True,
-                timeout=8.0,
-            )
-            if resp.status_code == 200:
-                items = parse_bing_html(resp.text, max_results=limit)
-                if items:
-                    return items
-        except Exception as exc:
-            logger.debug("Bing 搜索失败，准备切换 DuckDuckGo 兜底：%s", exc)
+        # 1. 国内中文查询优先百度与搜狗（本地门店、餐厅招牌菜、大众点评、攻略远比 cn.bing.com 准确）
+        has_cjk = bool(re.search(r"[\u4e00-\u9fff]", q))
+        if has_cjk:
+            try:
+                resp = client.get(
+                    "https://www.baidu.com/s",
+                    params={"wd": q, "rn": str(max(limit, 8))},
+                    headers=headers,
+                    follow_redirects=True,
+                    timeout=8.0,
+                )
+                if resp.status_code == 200:
+                    items = filter_search_results(q, parse_baidu_html(resp.text, max_results=limit + 3))
+                    if items:
+                        return items[:limit]
+            except Exception as exc:
+                logger.debug("百度搜索失败，尝试下一源：%s", exc)
 
-        # 2. DuckDuckGo HTML 兜底
+            try:
+                resp = client.get(
+                    "https://www.sogou.com/web",
+                    params={"query": q},
+                    headers=headers,
+                    follow_redirects=True,
+                    timeout=8.0,
+                )
+                if resp.status_code == 200:
+                    items = filter_search_results(q, parse_sogou_html(resp.text, max_results=limit + 3))
+                    if items:
+                        return items[:limit]
+            except Exception as exc:
+                logger.debug("搜狗搜索失败，尝试 Bing：%s", exc)
+
+        # 2. Bing 中文搜索（若原词被拆成字典垃圾，自动加引号精准重搜）
+        bing_queries = [q] if (not has_cjk or " " in q or '"' in q) else [q, f'"{q}"']
+        for bq in bing_queries:
+            try:
+                resp = client.get(
+                    "https://cn.bing.com/search",
+                    params={"q": bq, "setlang": "zh-Hans"},
+                    headers=headers,
+                    follow_redirects=True,
+                    timeout=8.0,
+                )
+                if resp.status_code == 200:
+                    items = filter_search_results(q, parse_bing_html(resp.text, max_results=limit + 3))
+                    if items:
+                        return items[:limit]
+            except Exception as exc:
+                logger.debug("Bing 搜索失败，准备切换 DuckDuckGo 兜底：%s", exc)
+                break
+
+        # 3. DuckDuckGo HTML 兜底
         try:
             resp = client.get(
                 "https://html.duckduckgo.com/html/",
@@ -196,9 +364,9 @@ def web_search(
                 timeout=8.0,
             )
             if resp.status_code == 200:
-                items = parse_duckduckgo_html(resp.text, max_results=limit)
+                items = filter_search_results(q, parse_duckduckgo_html(resp.text, max_results=limit + 3))
                 if items:
-                    return items
+                    return items[:limit]
         except Exception as exc:
             logger.warning("DuckDuckGo 兜底搜索失败：%s", exc)
         return []

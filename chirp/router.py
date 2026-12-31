@@ -28,7 +28,7 @@ from .web_tools import fetch_weather, fetch_webpage, format_search_results, web_
 
 logger = logging.getLogger(__name__)
 
-HELP_TEXT = """**小鸡 · CHIRP（v2.2.0 · 免 @ 群友 + 真交付成品 Skill-Agent）**
+HELP_TEXT = """**小鸡 · CHIRP（v2.2.1 · 免 @ 群友 + 深度中文联网 + 真交付成品 Skill-Agent）**
 
 **真正动手干实事（直接用自然语言说即可）**
 - **建多维表格 / Excel**：直接说*“帮我建一个竞品对比多维表格”* → 优先建飞书多维表，无权限自动生成标准 `.xlsx` 发回聊天框（点「导入为多维表格」3 秒上云）
@@ -41,7 +41,8 @@ HELP_TEXT = """**小鸡 · CHIRP（v2.2.0 · 免 @ 群友 + 真交付成品 Skil
 - `/群聊模式 [智能|活跃|仅艾特]` — 按群切换免 @ 参与活跃度（群里直接说“小鸡安静点 / 活跃点”也能切）
 - `/体检` — 一键探测当前飞书应用实际具备哪些 API 权限（免 @ 群消息、发文件、群列表等）
 
-**快慢双脑、人设风格与 Skills**
+**快慢双脑、模型切换、人设风格与 Skills**
+- `/模型 [auto|qwen|deepseek|gemini]` — 一键热切换主力大脑（日常聊吃喝玩乐与中文联网推荐 `qwen`）
 - `/风格 [自然|职场|犀利|朋友]` · `/统计 [天数]`
 - `/技能列表` · `/技能 <名> <内容>` · `/开启技能 <名>` · `/关闭技能 <名>`
 
@@ -211,11 +212,69 @@ class MessageRouter:
                 card_template="green",
             )
 
+        # --- 主力模型在线热切换 ---
+        if cmd in ("/模型", "/model", "/provider"):
+            alias_map = {
+                "auto": "auto",
+                "自动": "auto",
+                "qwen": "qwen",
+                "千问": "qwen",
+                "通义": "qwen",
+                "通义千问": "qwen",
+                "百炼": "qwen",
+                "deepseek": "deepseek",
+                "ds": "deepseek",
+                "深度求索": "deepseek",
+                "gemini": "gemini",
+                "谷歌": "gemini",
+            }
+            cur_pref = self.brain.get_active_provider()
+            eff_chain = self.brain.resolve_effective_chat_chain()
+            if not arg:
+                lines = [
+                    f"**当前主力偏好**：`{cur_pref}`",
+                    f"**当前生效通道链**：`{' -> '.join(eff_chain) or '未配置'}`",
+                    f"- DeepSeek：`{'已配置 (' + self.config.deepseek_model + ')' if self.config.deepseek_ready else '未配置'}`",
+                    f"- 通义千问：`{'已配置 (' + self.config.qwen_model + '，支持强制深度联网)' if self.config.qwen_ready else '未配置'}`",
+                    f"- Gemini：`{'已配置 (' + self.config.gemini_model + ')' if self.config.gemini_ready else '未配置'}`",
+                    "",
+                    "发送 `/模型 千问` · `/模型 deepseek` · `/模型 gemini` · `/模型 auto` 即可一键切换（无需改 `.env`）。",
+                ]
+                return RouterReply(title="主力模型与通道切换", content="\n".join(lines), card_template="indigo")
+
+            target = alias_map.get(arg.strip().lower())
+            if not target:
+                return RouterReply(
+                    title="未识别模型通道",
+                    content="可选通道：`千问`（qwen） / `deepseek` / `gemini` / `auto`（自动）",
+                    card_template="orange",
+                )
+            if target != "auto" and not self.config.is_provider_ready(target, task="chat"):
+                return RouterReply(
+                    title="通道未配置 Key",
+                    content=f"当前 `.env` 尚未配置 `{target}` 的 API Key，无法切换。请先在 `.env` 填入对应 Key 后发 `/重载配置`。",
+                    card_template="orange",
+                )
+            self.brain.set_active_provider(target)
+            new_chain = self.brain.resolve_effective_chat_chain()
+            return RouterReply(
+                title="主力模型已切换",
+                content=f"已将主力偏好切换为 **`{target}`**，当前生效通道链：`{' -> '.join(new_chain) or '未配置'}`。",
+                card_template="green",
+            )
+
         # --- 飞书权限与能力一键体检 ---
         if cmd in ("/体检", "/自检", "/doctor", "/probe"):
+            eff_chain = self.brain.resolve_effective_chat_chain()
+            search_engine = (
+                f"阿里云百炼强制深搜（{self.config.qwen_model} + forced_search/pro）+ 百度/搜狗/Bing 兜底"
+                if (self.config.qwen_ready and self.config.qwen_enable_search)
+                else "免费多源中文搜索（百度/搜狗/Bing）⚠️ 未配 QWEN_API_KEY，建议配置千问获得最强中文联网"
+            )
             lines = [
-                f"**小鸡 · CHIRP v2.2.0 能力体检**",
-                f"- 对话模型链：`{' -> '.join(self.config.resolve_provider_chain('chat')) or '未配置'}`",
+                f"**小鸡 · CHIRP v2.2.1 能力体检**",
+                f"- 当前生效对话链：`{' -> '.join(eff_chain) or '未配置'}`（偏好 `{self.brain.get_active_provider()}`）",
+                f"- 联网搜索引擎：{search_engine}",
                 f"- 识图模型链：`{' -> '.join(self.config.resolve_provider_chain('vision')) or '未配置'}`",
                 f"- 默认群聊模式：`{self.config.group_chat_mode}`（冷却 {self.config.group_chat_cooldown_seconds}s）",
                 f"- 本地交付物目录：`{self.config.deliverables_dir}`",

@@ -30,6 +30,7 @@ from chirp.memory_reader import MemoryVaultReader
 from chirp.router import MessageRouter
 from chirp.storage import BotStorage
 from chirp.tribody_client import TriBodyClient
+from chirp.web_tools import filter_search_results, parse_baidu_html, web_search
 
 
 class FakeFeishuDeliverableChannel:
@@ -376,6 +377,83 @@ class TestV22AgentUpgrade(unittest.TestCase):
         probe_reply = router.handle_incoming(IncomingMessage(session_id="feishu:oc_p2p", text="/体检", channel="feishu"))
         self.assertIn("能力体检", probe_reply.content)
         self.assertIn("上传并回传文件", probe_reply.content)
+
+    def test_web_search_filters_dictionary_noise_and_qwen_forced_pro_search(self) -> None:
+        # 1. 验证垃圾词典/欧模网结果被精准过滤，不会污染“欧记大排档”搜索
+        noisy_items = [
+            {"title": "欧字的意思_新华字典", "url": "https://dict.example/ou", "snippet": "欧的拼音、部首、笔顺"},
+            {"title": "欧模网 - 3D模型下载", "url": "https://om.example", "snippet": "室内设计模型"},
+        ]
+        self.assertEqual(filter_search_results("欧记大排档", noisy_items), [])
+
+        mixed_items = noisy_items + [
+            {"title": "南昌欧记大排档必点招牌菜推荐", "url": "https://food.example/ouji", "snippet": "蟹脚捞粉、油浸鱼、凤爪必点"},
+        ]
+        filtered = filter_search_results("欧记大排档", mixed_items)
+        self.assertEqual(len(filtered), 1)
+        self.assertIn("蟹脚捞粉", filtered[0]["snippet"])
+
+        # 2. 验证百度中文 HTML 解析与多源降级
+        baidu_html = (
+            '<div class="result c-container">'
+            '<h3><a href="https://food.example/ouji">欧记大排档必点菜单</a></h3>'
+            '<p>招牌蟹脚捞粉、油浸鱼、椒盐虾推荐。</p></div>'
+        )
+        b_items = parse_baidu_html(baidu_html, max_results=3)
+        self.assertEqual(len(b_items), 1)
+        self.assertIn("欧记大排档", b_items[0]["title"])
+
+        def mock_web(request: httpx.Request) -> httpx.Response:
+            if "baidu.com" in str(request.url):
+                return httpx.Response(200, text=baidu_html)
+            return httpx.Response(404)
+
+        w_http = httpx.Client(transport=httpx.MockTransport(mock_web))
+        self.addCleanup(w_http.close)
+        searched = web_search("欧记大排档", http_client=w_http)
+        self.assertEqual(len(searched), 1)
+        self.assertIn("蟹脚捞粉", searched[0]["snippet"])
+
+        # 3. 验证千问原生搜索携带 forced_search + search_strategy=pro，且支持 /模型 热切换
+        self.config.qwen_api_key = "sk-qwen-test"
+        self.config.qwen_api_base = "https://dashscope.local/compatible-mode/v1"
+        captured_payloads: list[dict[str, Any]] = []
+
+        def mock_qwen(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            captured_payloads.append(body)
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"role": "assistant", "content": "欧记大排档招牌菜：蟹脚捞粉、油浸鱼、辣卤凤爪。"}}]},
+            )
+
+        oai_http = httpx.Client(transport=httpx.MockTransport(mock_qwen))
+        self.addCleanup(oai_http.close)
+        brain = LLMBrain(
+            self.config,
+            self.storage,
+            TriBodyClient(),
+            MemoryVaultReader(self.config.memory_vault_dir),
+            openai_http_client=oai_http,
+        )
+        ans = brain.openai.search_via_qwen("欧记大排档 招牌菜")
+        self.assertIn("蟹脚捞粉", ans)
+        self.assertTrue(captured_payloads[-1].get("enable_search"))
+        self.assertEqual((captured_payloads[-1].get("search_options") or {}).get("forced_search"), True)
+        self.assertEqual((captured_payloads[-1].get("search_options") or {}).get("search_strategy"), "pro")
+
+        # 4. 验证 /模型 千问 热切换与持久化
+        router = MessageRouter(
+            self.config,
+            self.storage,
+            TriBodyClient(),
+            MemoryVaultReader(self.config.memory_vault_dir),
+            brain,
+        )
+        self.assertEqual(brain.resolve_effective_chat_chain()[0], "deepseek")
+        sw = router.handle_incoming(IncomingMessage(session_id="s_m", text="/模型 千问", channel="feishu"))
+        self.assertIn("qwen", sw.content)
+        self.assertEqual(brain.resolve_effective_chat_chain()[0], "qwen")
 
 
 if __name__ == "__main__":

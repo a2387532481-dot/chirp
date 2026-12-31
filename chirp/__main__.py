@@ -109,7 +109,7 @@ def _build_runtime(config: BotConfig, env_file: Path | None = None):
 def cmd_run(config: BotConfig, env_file: Path | None = None) -> int:
     storage, router, feishu, wechat, watcher, scheduler = _build_runtime(config, env_file=env_file)
     summary_text = json.dumps(config.safe_summary(), ensure_ascii=False, indent=2)
-    logging.getLogger("chirp").info("小鸡 · CHIRP v2.2.0（免 @ 群友 + 真交付 Skill-Agent）启动配置摘要（已脱敏）：\n%s", summary_text)
+    logging.getLogger("chirp").info("小鸡 · CHIRP v2.2.1（免 @ 群友 + 深度中文联网 + 真交付 Skill-Agent）启动配置摘要（已脱敏）：\n%s", summary_text)
 
     if not feishu.enabled and not wechat.enabled:
         logging.getLogger("chirp").warning(
@@ -153,7 +153,7 @@ def cmd_run(config: BotConfig, env_file: Path | None = None) -> int:
 
 def cmd_chat(config: BotConfig) -> int:
     storage, router, _, _, _, _ = _build_runtime(config)
-    print("=== 小鸡 · CHIRP v2.2.0（DeepSeek / 通义千问 / Gemini 多模型本地终端）===")
+    print("=== 小鸡 · CHIRP v2.2.1（DeepSeek / 通义千问 / Gemini 多模型本地终端）===")
     print("支持：/风格 /技能列表 /记住 /问知识库 /看图 /转文字 /读文件 /早报 /周报 /统计 /帮助，输入 exit 退出。\n")
     session_id = "local:cli"
     try:

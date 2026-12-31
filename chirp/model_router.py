@@ -167,6 +167,7 @@ class OpenAICompatClient:
         vision: bool = False,
         reasoning: bool = False,
         enable_search: bool = False,
+        search_options: dict[str, Any] | None = None,
         model_override: str | None = None,
         temperature: float = 0.65,
         on_stream_update: StreamUpdateCallback | None = None,
@@ -194,6 +195,8 @@ class OpenAICompatClient:
             payload["temperature"] = temperature
         if provider.strip().lower() == "qwen" and enable_search:
             payload["enable_search"] = True
+            if search_options:
+                payload["search_options"] = search_options
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
@@ -323,28 +326,48 @@ class OpenAICompatClient:
             return []
 
     def search_via_qwen(self, query: str) -> str:
-        """通过阿里云百炼原生 enable_search=True 执行国内直连稳定联网检索。"""
+        """通过阿里云百炼原生 enable_search + forced_search 执行国内直连深度联网检索。"""
         if not self.config.qwen_ready or not self.config.qwen_enable_search:
             return ""
         messages = [
             {
                 "role": "system",
                 "content": (
-                    "你是一个精准的实时联网信息检索助手。请基于最新网络搜索结果，用简洁客观的中文列出 3~6 条高价值核心事实、"
-                    "关键日期/数据与参考来源（如网页名或链接），严禁编造未经检索证实的信息。"
+                    "你是精准的中文实时联网检索助手。请基于最新网络搜索结果，用简洁客观的中文汇总核心事实：\n"
+                    "- 查餐厅/门店时，给出真实所在城市/特色、具体必点招牌菜名、口碑评价与大概人均；\n"
+                    "- 查商品/新闻/攻略/人物时，给出准确参数、价格、日期或观点并附参考来源；\n"
+                    "- 严禁编造未搜到的信息；如果确实没搜到，如实说明。"
                 ),
             },
-            {"role": "user", "content": f"请联网检索以下问题的最新准确信息：{query}"},
+            {"role": "user", "content": f"请务必联网搜索并汇总以下内容的准确信息：{query}"},
         ]
-        res = self.chat_once(
-            "qwen",
-            messages,
-            tools=None,
-            stream=False,
-            enable_search=True,
-            temperature=0.2,
-        )
-        return res.content.strip()
+        try:
+            res = self.chat_once(
+                "qwen",
+                messages,
+                tools=None,
+                stream=False,
+                enable_search=True,
+                search_options={
+                    "forced_search": True,
+                    "enable_source": True,
+                    "search_strategy": "pro",
+                },
+                temperature=0.2,
+            )
+            return res.content.strip()
+        except Exception as exc:
+            # 兼容部分旧模型/中转网关不识别 search_options 的情况，自动回退基础 enable_search
+            logger.debug("百炼 pro 强制深搜参数不兼容，回退基础 enable_search：%s", exc)
+            res = self.chat_once(
+                "qwen",
+                messages,
+                tools=None,
+                stream=False,
+                enable_search=True,
+                temperature=0.2,
+            )
+            return res.content.strip()
 
     def analyze_image(
         self,
