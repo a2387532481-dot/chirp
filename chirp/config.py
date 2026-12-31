@@ -97,9 +97,9 @@ class BotConfig:
     morning_brief_time: str = ""
     weekly_report_time: str = ""
 
-    # 多模型路由与风格
-    primary_provider: str = "auto"  # auto | deepseek | qwen | gemini
-    fallback_providers: list[str] = field(default_factory=lambda: ["qwen", "deepseek", "gemini"])
+    # 多模型路由与风格（默认通义千问优先，更贴合中文群聊、本地生活与联网搜索）
+    primary_provider: str = "auto"  # auto（qwen -> deepseek -> gemini）| qwen | deepseek | gemini
+    fallback_providers: list[str] = field(default_factory=lambda: ["deepseek", "qwen", "gemini"])
     vision_provider: str = "auto"  # auto | qwen | gemini
     default_style: str = "concise"  # concise | workplace | sharp | friend
     llm_timeout_seconds: float = 45.0
@@ -127,6 +127,12 @@ class BotConfig:
     qwen_vl_model: str = "qwen-vl-max"
     qwen_embedding_model: str = "text-embedding-v3"
     qwen_enable_search: bool = True
+
+    # 专业 AI 联网搜索 API（博查 Bocha 国内免翻墙首选 + Tavily 备用，稳定返回真实可点 URL）
+    bocha_api_key: str = ""
+    bocha_api_base: str = "https://api.bochaai.com/v1/web-search"
+    tavily_api_key: str = ""
+    tavily_api_base: str = "https://api.tavily.com/search"
 
     # 官方 Gemini API（google-genai >= 3.8.0 Interactions API）
     gemini_api_key: str = ""
@@ -206,6 +212,14 @@ class BotConfig:
         return bool(self.gemini_api_key and self.gemini_model)
 
     @property
+    def bocha_ready(self) -> bool:
+        return bool(self.bocha_api_key)
+
+    @property
+    def tavily_ready(self) -> bool:
+        return bool(self.tavily_api_key)
+
+    @property
     def any_llm_ready(self) -> bool:
         return self.deepseek_ready or self.qwen_ready or self.gemini_ready
 
@@ -241,9 +255,9 @@ class BotConfig:
             if self.primary_provider in ("deepseek", "qwen", "gemini"):
                 raw_order.append(self.primary_provider)
             else:
-                raw_order.extend(["deepseek", "qwen", "gemini"])
+                raw_order.extend(["qwen", "deepseek", "gemini"])
             raw_order.extend(p.lower() for p in self.fallback_providers)
-            raw_order.extend(["deepseek", "qwen", "gemini"])
+            raw_order.extend(["qwen", "deepseek", "gemini"])
 
         chain: list[str] = []
         for p in raw_order:
@@ -279,6 +293,8 @@ class BotConfig:
             "qwen_vl_model": self.qwen_vl_model,
             "qwen_embedding_model": self.qwen_embedding_model,
             "qwen_enable_search": self.qwen_enable_search,
+            "bocha_search_configured": self.bocha_ready,
+            "tavily_search_configured": self.tavily_ready,
             "enable_smart_routing": self.enable_smart_routing,
             "auto_memory_extract": self.auto_memory_extract,
             "auto_rag_enabled": self.auto_rag_enabled,
@@ -348,9 +364,9 @@ def load_config(env_file: Path | None = None, *, override_env: bool = False) -> 
     if group_mode not in VALID_GROUP_CHAT_MODES:
         group_mode = "smart"
 
-    fallbacks = [p.lower() for p in _parse_csv_list(os.environ.get("FALLBACK_PROVIDERS", "qwen,deepseek,gemini"))]
+    fallbacks = [p.lower() for p in _parse_csv_list(os.environ.get("FALLBACK_PROVIDERS", "deepseek,qwen,gemini"))]
     if not fallbacks:
-        fallbacks = ["qwen", "deepseek", "gemini"]
+        fallbacks = ["deepseek", "qwen", "gemini"]
 
     thinking_level = os.environ.get("GEMINI_THINKING_LEVEL", "medium").strip().lower()
     if thinking_level not in VALID_THINKING_LEVELS:
@@ -425,6 +441,10 @@ def load_config(env_file: Path | None = None, *, override_env: bool = False) -> 
         qwen_vl_model=qwen_vl_model,
         qwen_embedding_model=qwen_embedding_model,
         qwen_enable_search=_parse_bool(os.environ.get("QWEN_ENABLE_SEARCH"), default=True),
+        bocha_api_key=os.environ.get("BOCHA_API_KEY", "").strip(),
+        bocha_api_base=os.environ.get("BOCHA_API_BASE", "https://api.bochaai.com/v1/web-search").strip(),
+        tavily_api_key=os.environ.get("TAVILY_API_KEY", "").strip(),
+        tavily_api_base=os.environ.get("TAVILY_API_BASE", "https://api.tavily.com/search").strip(),
         gemini_api_key=gemini_key,
         gemini_model=os.environ.get("GEMINI_MODEL", "gemini-helium").strip() or "gemini-helium",
         gemini_thinking_level=thinking_level,

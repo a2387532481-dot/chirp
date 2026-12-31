@@ -263,7 +263,7 @@ class TestV20Architecture(unittest.TestCase):
         self.assertTrue(cfg.qwen_ready)
         self.assertTrue(cfg.qwen_vl_ready)
         self.assertEqual(cfg.gemini_proxy, "http://127.0.0.1:7890")
-        self.assertEqual(cfg.resolve_provider_chain("chat")[:2], ["deepseek", "qwen"])
+        self.assertEqual(cfg.resolve_provider_chain("chat")[:2], ["qwen", "deepseek"])
         self.assertEqual(cfg.resolve_provider_chain("vision")[0], "qwen")
 
     def test_post_mixed_text_and_file_auto_triggers_read_and_system_prompt_injection(self) -> None:

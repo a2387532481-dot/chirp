@@ -24,11 +24,11 @@ from .memory_reader import MemoryVaultReader
 from .rss_reader import build_rss_digest
 from .storage import BotStorage
 from .tribody_client import TriBodyClient, TriBodyUnavailableError
-from .web_tools import fetch_weather, fetch_webpage, format_search_results, web_search
+from .web_tools import fetch_weather, fetch_webpage, format_search_results, smart_web_search, web_search
 
 logger = logging.getLogger(__name__)
 
-HELP_TEXT = """**小鸡 · CHIRP（v2.2.1 · 免 @ 群友 + 深度中文联网 + 真交付成品 Skill-Agent）**
+HELP_TEXT = """**小鸡 · CHIRP（v2.2.2 · 通义千问主力 + 博查/Tavily 专业联网 + 免 @ 群聊识图读表）**
 
 **真正动手干实事（直接用自然语言说即可）**
 - **建多维表格 / Excel**：直接说*“帮我建一个竞品对比多维表格”* → 优先建飞书多维表，无权限自动生成标准 `.xlsx` 发回聊天框（点「导入为多维表格」3 秒上云）
@@ -148,27 +148,29 @@ class MessageRouter:
                 card_template="blue",
             )
 
-        # --- 去 AI 味表达风格切换 ---
+        # --- 去 AI 味表达风格切换（支持按群/私聊独立设置） ---
         if cmd in ("/风格", "/style"):
-            cur = self.brain.get_active_style()
+            cur = self.brain.get_active_style(msg.session_id)
+            scope_label = "本群当前风格" if msg.chat_type == "group" else "当前对话风格"
             if not arg:
-                lines = [f"**当前表达风格**：`{cur}` — {STYLE_LABELS.get(cur, cur)}", "", "**可选风格**"]
+                lines = [f"**{scope_label}**：{STYLE_LABELS.get(cur, cur)}（{cur}）", "", "**可选风格**"]
                 for k, desc in STYLE_LABELS.items():
                     mark = "（当前）" if k == cur else ""
                     lines.append(f"- `{k}`：{desc}{mark}")
-                lines.append("\n发送 `/风格 极简` · `/风格 职场` · `/风格 犀利` · `/风格 朋友` 即可一键切换。")
+                lines.append("\n发送 `/风格 自然` · `/风格 职场` · `/风格 犀利` · `/风格 朋友` 即可为本会话单独切换（工作群与朋友群互不干扰）。")
                 return RouterReply(title="表达风格与去口癖设置", content="\n".join(lines), card_template="indigo")
             resolved = resolve_style_key(arg)
             if not resolved:
                 return RouterReply(
                     title="未识别风格",
-                    content="可选风格：`极简`（concise） / `职场`（workplace） / `犀利`（sharp） / `朋友`（friend）",
+                    content="可选风格：`自然`（concise） / `职场`（workplace） / `犀利`（sharp） / `朋友`（friend）",
                     card_template="orange",
                 )
-            self.brain.set_active_style(resolved)
+            self.brain.set_active_style(resolved, session_id=msg.session_id)
+            where = "本群" if msg.chat_type == "group" else "当前窗口"
             return RouterReply(
                 title="风格已切换",
-                content=f"已切换为 **{STYLE_LABELS[resolved]}**（`{resolved}`），后续所有对话均自动生效。",
+                content=f"{where}已切换为 **{STYLE_LABELS[resolved]}**（{resolved}），不影响其他群聊。",
                 card_template="green",
             )
 
@@ -200,7 +202,7 @@ class MessageRouter:
                 self.storage.set_group_mode(target_chat_id, resolved_mode)
                 return RouterReply(
                     title="群聊模式已更新",
-                    content=f"本群已切换为 **{GROUP_MODE_LABELS[resolved_mode]}**（`{resolved_mode}`）。",
+                    content=f"本群已切换为 **{GROUP_MODE_LABELS[resolved_mode]}**（{resolved_mode}）。",
                     card_template="green",
                 )
             self.config.group_chat_mode = resolved_mode
@@ -208,7 +210,7 @@ class MessageRouter:
                 self.feishu_channel.group_decider.default_mode = resolved_mode
             return RouterReply(
                 title="默认群聊模式已更新",
-                content=f"已将默认群聊模式切换为 **{GROUP_MODE_LABELS[resolved_mode]}**（`{resolved_mode}`）。在任意群里发送 `/群聊模式` 可单独覆写该群。",
+                content=f"已将默认群聊模式切换为 **{GROUP_MODE_LABELS[resolved_mode]}**（{resolved_mode}）。在任意群里发送 `/群聊模式` 可单独覆写该群。",
                 card_template="green",
             )
 
@@ -263,24 +265,33 @@ class MessageRouter:
                 card_template="green",
             )
 
-        # --- 飞书权限与能力一键体检 ---
+        # --- 飞书权限与模型/联网全链路一键体检 ---
         if cmd in ("/体检", "/自检", "/doctor", "/probe"):
             eff_chain = self.brain.resolve_effective_chat_chain()
-            search_engine = (
-                f"阿里云百炼强制深搜（{self.config.qwen_model} + forced_search/pro）+ 百度/搜狗/Bing 兜底"
-                if (self.config.qwen_ready and self.config.qwen_enable_search)
-                else "免费多源中文搜索（百度/搜狗/Bing）⚠️ 未配 QWEN_API_KEY，建议配置千问获得最强中文联网"
-            )
+            search_parts: list[str] = []
+            if self.config.bocha_ready:
+                search_parts.append("博查 API（主）")
+            if self.config.tavily_ready:
+                search_parts.append("Tavily API")
+            if self.config.qwen_ready and self.config.qwen_enable_search:
+                search_parts.append("千问百炼深搜")
+            search_parts.append("百度/搜狗/Bing 兜底")
             lines = [
-                f"**小鸡 · CHIRP v2.2.1 能力体检**",
-                f"- 当前生效对话链：`{' -> '.join(eff_chain) or '未配置'}`（偏好 `{self.brain.get_active_provider()}`）",
-                f"- 联网搜索引擎：{search_engine}",
+                f"**小鸡 · CHIRP v2.2.2 全链路能力体检**",
+                f"- 当前生效对话链：`{' -> '.join(eff_chain) or '未配置'}`（偏好 {self.brain.get_active_provider()}）",
+                f"- 联网搜索优先级：{' -> '.join(search_parts)}",
                 f"- 识图模型链：`{' -> '.join(self.config.resolve_provider_chain('vision')) or '未配置'}`",
-                f"- 默认群聊模式：`{self.config.group_chat_mode}`（冷却 {self.config.group_chat_cooldown_seconds}s）",
-                f"- 本地交付物目录：`{self.config.deliverables_dir}`",
+                f"- 当前会话风格：{self.brain.get_active_style(msg.session_id)} · 默认群聊模式：{self.config.group_chat_mode}",
                 "",
-                "**飞书权限实测**",
+                "**模型与专业联网 API 实测**",
             ]
+            # 单测 MockTransport 或无 Key 时也能安全跑完实测
+            for label, ok, detail in self.brain.probe_models_and_search():
+                icon = "✅" if ok else "⚠️"
+                lines.append(f"- {icon} **{label}**：{detail}")
+
+            lines.append("")
+            lines.append("**飞书权限实测**")
             if self.feishu_channel is not None and hasattr(self.feishu_channel, "probe_capabilities"):
                 probe = self.feishu_channel.probe_capabilities()
                 for label, ok, detail in probe.get("checks") or []:
@@ -288,7 +299,7 @@ class MessageRouter:
                     lines.append(f"- {icon} **{label}**：{detail}")
             else:
                 lines.append("- ⚠️ 当前未挂载飞书通道（离线/CLI 模式）")
-            return RouterReply(title="小鸡能力与权限体检", content="\n".join(lines), card_template="indigo")
+            return RouterReply(title="小鸡全链路体检", content="\n".join(lines), card_template="indigo")
 
         # --- 可插拔 Skills 技能引擎 ---
         if cmd in ("/技能列表", "/skills"):
@@ -871,24 +882,58 @@ class MessageRouter:
         # --- 实时联网搜索与网页速读 ---
         if cmd in ("/搜", "/搜索", "/search"):
             if not arg:
-                return RouterReply(title="用法提示", content="用法：`/搜 <关键词>`，例如：`/搜 STM32 HAL 串口 DMA`", card_template="orange")
+                return RouterReply(title="用法提示", content="用法：`/搜 <关键词>`，例如：`/搜 欧记大排档 招牌菜`", card_template="orange")
             if msg.on_stream_update:
                 msg.on_stream_update("", "正在联网检索最新信息…")
             try:
+                # 1. 优先博查 / Tavily 专业联网 API（稳定带真实可点 URL）
+                if self.config.bocha_ready or self.config.tavily_ready:
+                    sr = smart_web_search(
+                        arg,
+                        max_results=5,
+                        bocha_api_key=self.config.bocha_api_key,
+                        bocha_api_base=self.config.bocha_api_base,
+                        tavily_api_key=self.config.tavily_api_key,
+                        tavily_api_base=self.config.tavily_api_base,
+                        http_client=self.brain._web_http_client,
+                    )
+                    items = sr.get("results") or []
+                    if items:
+                        self.storage.set_kv(
+                            f"last_search_results:{msg.session_id}",
+                            json.dumps({"query": arg, "results": items[:8]}, ensure_ascii=False),
+                        )
+                    formatted = format_search_results(arg, items)
+                    if sr.get("answer"):
+                        formatted = f"{sr['answer']}\n\n{formatted}"
+                    self.brain.record_context_turn(msg.session_id, f"[联网搜索] {arg}", formatted)
+                    return RouterReply(title=f"联网搜索 · {arg[:20]}", content=formatted, card_template="blue")
+
+                # 2. 次选千问原生强制深搜
                 if (
                     self.config.qwen_ready
                     and self.config.qwen_enable_search
                     and self.brain._web_http_client is None
                 ):
-                    qwen_ans = self.brain.openai.search_via_qwen(arg)
-                    if qwen_ans:
-                        self.brain.record_context_turn(msg.session_id, f"[联网搜索] {arg}", qwen_ans)
-                        return RouterReply(
-                            title=f"联网搜索 · {arg[:20]}",
-                            content=qwen_ans,
-                            card_template="blue",
-                        )
+                    try:
+                        qwen_ans = self.brain.openai.search_via_qwen(arg)
+                        if qwen_ans:
+                            self.brain.record_context_turn(msg.session_id, f"[联网搜索] {arg}", qwen_ans)
+                            return RouterReply(
+                                title=f"联网搜索 · {arg[:20]}",
+                                content=qwen_ans,
+                                card_template="blue",
+                            )
+                    except Exception:
+                        pass
+
+                # 3. 免费中文多源搜索兜底
                 results = web_search(arg, max_results=5, http_client=self.brain._web_http_client)
+                if results:
+                    self.storage.set_kv(
+                        f"last_search_results:{msg.session_id}",
+                        json.dumps({"query": arg, "results": results[:8]}, ensure_ascii=False),
+                    )
                 formatted = format_search_results(arg, results)
                 self.brain.record_context_turn(msg.session_id, f"[联网搜索] {arg}", formatted)
                 return RouterReply(

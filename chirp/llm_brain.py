@@ -51,7 +51,14 @@ from .scheduler import normalize_daily_rule, parse_local_datetime
 from .skills_engine import SkillsEngine
 from .storage import BotStorage
 from .tribody_client import TriBodyClient, TriBodyUnavailableError
-from .web_tools import fetch_weather, fetch_webpage, web_search
+from .web_tools import (
+    fetch_weather,
+    fetch_webpage,
+    search_via_bocha,
+    search_via_tavily,
+    smart_web_search,
+    web_search,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -683,7 +690,20 @@ _ACTION_TOOL_HINTS = (
     "统计表格",
     "导成",
     "导出",
+    "调研",
+    "对比表",
+    "做成",
+    "生成",
+    "发链接",
+    "找链接",
+    "给我链接",
+    "推荐一下",
+    "招牌菜",
+    "必点",
+    "菜单",
 )
+
+_LINK_FOLLOWUP_HINTS = ("链接", "网址", "url", "来源", "原网页", "原文", "地址", "导航", "发出来")
 
 _MEMORY_SIGNAL_HINTS = ("我目前", "我现在", "我在", "我平时", "我习惯", "我喜欢", "我不喜欢", "以后回复", "以后给我", "我是做", "我负责")
 
@@ -867,12 +887,20 @@ class LLMBrain:
         self.storage.set_kv(f"gemini_last_interaction_id:{session_id}", "")
         return self.storage.clear_history(session_id)
 
-    def get_active_style(self) -> str:
+    def get_active_style(self, session_id: str = "") -> str:
+        """优先读取当前会话/群独立风格，未单独设置时回退全局默认风格。"""
+        if session_id:
+            scoped = (self.storage.get_kv(f"active_style:{session_id}") or "").strip().lower()
+            if scoped:
+                return scoped
         saved = (self.storage.get_kv("active_style") or "").strip().lower()
         return saved or self.config.default_style or "concise"
 
-    def set_active_style(self, style_key: str) -> None:
-        self.storage.set_kv("active_style", style_key)
+    def set_active_style(self, style_key: str, session_id: str = "") -> None:
+        if session_id:
+            self.storage.set_kv(f"active_style:{session_id}", style_key)
+        else:
+            self.storage.set_kv("active_style", style_key)
 
     def get_active_provider(self) -> str:
         saved = (self.storage.get_kv("active_provider") or "").strip().lower()
@@ -959,6 +987,32 @@ class LLMBrain:
             lines.append(f"- {h['citation']}：{str(h['content'])[:320]}")
         return "\n".join(lines)
 
+    def _build_last_search_links_block(self, session_id: str, user_text: str) -> str:
+        """用户追问“发链接/来源/地址”时，直接注入上一轮刚搜到的真实链接缓存，0秒直出不断片。"""
+        if not session_id or not user_text:
+            return ""
+        low = user_text.lower()
+        if not any(h in low for h in _LINK_FOLLOWUP_HINTS):
+            return ""
+        raw = self.storage.get_kv(f"last_search_results:{session_id}")
+        if not raw:
+            return ""
+        try:
+            cached = json.loads(raw)
+        except ValueError:
+            return ""
+        items = cached.get("results") or []
+        if not items:
+            return ""
+        q = str(cached.get("query") or "")
+        lines = [f"【本会话最近一次联网搜索到的真实链接（关键词：{q}；用户要链接时直接提供以下真实 URL，严禁编造）】"]
+        for idx, it in enumerate(items[:6], start=1):
+            title = str(it.get("title") or "").strip()
+            url = str(it.get("url") or "").strip()
+            if url:
+                lines.append(f"{idx}. {title} — {url}")
+        return "\n".join(lines) if len(lines) > 1 else ""
+
     def _build_system_prompt(
         self,
         user_text: str = "",
@@ -973,7 +1027,7 @@ class LLMBrain:
         weekday = _WEEKDAY_CN[now.weekday()]
         parts = [
             f"{BASE_SYSTEM_PROMPT}\n\n当前时间：{now.strftime('%Y-%m-%d %H:%M')}（{weekday}）",
-            build_style_instruction(self.get_active_style()),
+            build_style_instruction(self.get_active_style(session_id)),
         ]
         if proactive_group:
             parts.append(
@@ -985,6 +1039,10 @@ class LLMBrain:
         staged_block = self._build_staged_attachments_block(session_id)
         if staged_block:
             parts.append(staged_block)
+
+        last_links_block = self._build_last_search_links_block(session_id, user_text)
+        if last_links_block:
+            parts.append(last_links_block)
 
         group_ctx = self._build_group_context_block(chat_id, chat_type)
         if group_ctx:
@@ -1245,8 +1303,60 @@ class LLMBrain:
 
             if name == "web_search":
                 q = str(args.get("query", "")).strip()
-                # 国内直连优先走阿里云百炼原生 enable_search + forced_search（稳定免翻墙、中文餐厅/攻略极强），失败回退多源中文搜索
-                qwen_err = ""
+                max_res = int(args.get("max_results", 5))
+                errors: list[str] = []
+
+                def _cache_links(items: list[dict[str, str]]) -> None:
+                    if session_id and items:
+                        try:
+                            self.storage.set_kv(
+                                f"last_search_results:{session_id}",
+                                json.dumps({"query": q, "results": items[:8]}, ensure_ascii=False),
+                            )
+                        except Exception:
+                            pass
+
+                # 1. 博查 Bocha AI 联网搜索 API（国内免翻墙首选，稳定返回真实可点 URL + 摘要）
+                if q and self.config.bocha_ready:
+                    try:
+                        b_items = search_via_bocha(
+                            q,
+                            self.config.bocha_api_key,
+                            max_results=max_res,
+                            base_url=self.config.bocha_api_base,
+                            http_client=self._web_http_client,
+                        )
+                        if b_items:
+                            _cache_links(b_items)
+                            return json.dumps(
+                                {"source": "bocha_api", "query": q, "results": b_items},
+                                ensure_ascii=False,
+                            ), False
+                    except Exception as exc:
+                        errors.append(f"bocha: {str(exc)[:100]}")
+                        logger.warning("博查搜索 API 失败，尝试下一级搜索：%s", exc)
+
+                # 2. Tavily AI 搜索 API（可选备用，同样返回真实 URL + 摘要答案）
+                if q and self.config.tavily_ready:
+                    try:
+                        t_ans, t_items = search_via_tavily(
+                            q,
+                            self.config.tavily_api_key,
+                            max_results=max_res,
+                            base_url=self.config.tavily_api_base,
+                            http_client=self._web_http_client,
+                        )
+                        if t_items or t_ans:
+                            _cache_links(t_items)
+                            return json.dumps(
+                                {"source": "tavily_api", "query": q, "summary": t_ans, "results": t_items},
+                                ensure_ascii=False,
+                            ), False
+                    except Exception as exc:
+                        errors.append(f"tavily: {str(exc)[:100]}")
+                        logger.warning("Tavily 搜索 API 失败，尝试下一级搜索：%s", exc)
+
+                # 3. 阿里云百炼千问原生强制深搜（国内直连免翻墙）
                 if (
                     q
                     and self.config.qwen_ready
@@ -1261,25 +1371,30 @@ class LLMBrain:
                                 ensure_ascii=False,
                             ), False
                     except Exception as exc:
-                        qwen_err = str(exc)[:120]
+                        errors.append(f"qwen_search: {str(exc)[:100]}")
                         logger.warning("千问原生联网失败，自动回退中文多源网页搜索：%s", exc)
+
+                # 4. 免费多源中文搜索兜底（百度 + 搜狗 + Bing 精准词 + DDG + 字典噪音过滤）
                 results = web_search(
                     q,
-                    max_results=int(args.get("max_results", 5)),
+                    max_results=max_res,
                     http_client=self._web_http_client,
                 )
+                _cache_links(results)
                 payload: dict[str, Any] = {
                     "source": "web_multi_search",
                     "query": q,
                     "results": results,
+                    "bocha_configured": self.config.bocha_ready,
+                    "tavily_configured": self.config.tavily_ready,
                     "qwen_search_configured": bool(self.config.qwen_ready and self.config.qwen_enable_search),
                 }
-                if qwen_err:
-                    payload["qwen_search_error"] = qwen_err
+                if errors:
+                    payload["upstream_errors"] = errors
                 if not results:
                     payload["hint"] = (
                         "未搜到高度相关的网页结果。建议换更精准的关键词（如补上城市名或“招牌菜/官网”）再调一次 web_search；"
-                        "若未配置 QWEN_API_KEY，建议在 .env 配置阿里云百炼 Key 解锁高质量中文深度联网。"
+                        "如需稳定直出可点链接，建议在 .env 配置 BOCHA_API_KEY 或 TAVILY_API_KEY。"
                     )
                 return json.dumps(payload, ensure_ascii=False), False
 
@@ -1771,6 +1886,74 @@ class LLMBrain:
         except Exception as exc:
             logger.debug("快脑群聊判别失败：%s", exc)
             return None
+
+    def probe_models_and_search(self) -> list[tuple[str, bool, str]]:
+        """轻量实测已配置的模型与专业联网搜索 API Key 连通性（供 /体检 一键排雷）。"""
+        checks: list[tuple[str, bool, str]] = []
+
+        def _fmt_err(exc: Exception) -> str:
+            s = str(exc)
+            low = s.lower()
+            if "401" in low or "unauthorized" in low or "invalid" in low and "key" in low:
+                return "401 未授权（请检查 .env 里的 API Key 是否填错、过期或含多余空格）"
+            if "429" in low or "quota" in low or "rate" in low or "balance" in low:
+                return "429 限流或余额不足"
+            if "timeout" in low or "timed out" in low or "connect" in low:
+                return f"网络超时/不可达：{s[:80]}"
+            return s[:100]
+
+        for prov, label, ready, model_name in (
+            ("qwen", "通义千问（百炼）", self.config.qwen_ready, self.config.qwen_model),
+            ("deepseek", "DeepSeek", self.config.deepseek_ready, self.config.deepseek_model),
+        ):
+            if not ready:
+                checks.append((f"{label}对话通道", False, "未配置 API Key"))
+                continue
+            try:
+                self.openai.chat_once(
+                    prov,
+                    [{"role": "user", "content": "1"}],
+                    tools=None,
+                    stream=False,
+                    reasoning=False,
+                    temperature=0.0,
+                )
+                checks.append((f"{label}对话通道（{model_name}）", True, "Key 有效且联通正常"))
+            except Exception as exc:
+                checks.append((f"{label}对话通道（{model_name}）", False, _fmt_err(exc)))
+
+        if self.config.bocha_ready:
+            try:
+                items = search_via_bocha(
+                    "北京天气",
+                    self.config.bocha_api_key,
+                    max_results=1,
+                    base_url=self.config.bocha_api_base,
+                    http_client=self._web_http_client,
+                )
+                checks.append(("博查 AI 联网 API（Bocha）", bool(items), "联通正常（可稳定返回真实 URL）" if items else "返回为空"))
+            except Exception as exc:
+                checks.append(("博查 AI 联网 API（Bocha）", False, _fmt_err(exc)))
+        else:
+            checks.append(("博查 AI 联网 API（Bocha）", False, "未配置 BOCHA_API_KEY（推荐在 open.bochaai.com 申请）"))
+
+        if self.config.tavily_ready:
+            try:
+                ans, items = search_via_tavily(
+                    "OpenAI",
+                    self.config.tavily_api_key,
+                    max_results=1,
+                    base_url=self.config.tavily_api_base,
+                    http_client=self._web_http_client,
+                )
+                ok = bool(items or ans)
+                checks.append(("Tavily AI 联网 API", ok, "联通正常（可稳定返回真实 URL）" if ok else "返回为空"))
+            except Exception as exc:
+                checks.append(("Tavily AI 联网 API", False, _fmt_err(exc)))
+        else:
+            checks.append(("Tavily AI 联网 API", False, "未配置 TAVILY_API_KEY（可选备用）"))
+
+        return checks
 
     def _download_media(self, meta: dict[str, Any], *, default_type: str = "file") -> bytes:
         res_type = str(meta.get("resource_type") or default_type)

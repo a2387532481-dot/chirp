@@ -377,6 +377,155 @@ def web_search(
         return _run(client)
 
 
+def search_via_bocha(
+    query: str,
+    api_key: str,
+    *,
+    max_results: int = 6,
+    base_url: str = "https://api.bochaai.com/v1/web-search",
+    http_client: httpx.Client | None = None,
+) -> list[dict[str, str]]:
+    """调用博查（Bocha）AI 联网搜索 API（国内免翻墙首选，稳定返回真实 URL 与中文摘要）。"""
+    q = (query or "").strip()
+    key = (api_key or "").strip()
+    if not q or not key:
+        return []
+    limit = max(1, min(10, int(max_results)))
+    headers = {
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "query": q,
+        "summary": True,
+        "freshness": "noLimit",
+        "count": limit,
+    }
+
+    def _call(client: httpx.Client) -> httpx.Response:
+        return client.post(base_url, headers=headers, json=payload, timeout=12.0)
+
+    if http_client is not None:
+        resp = _call(http_client)
+    else:
+        with httpx.Client(timeout=14.0) as client:
+            resp = _call(client)
+
+    resp.raise_for_status()
+    body = resp.json()
+    data = body.get("data") if isinstance(body.get("data"), dict) else body
+    web_pages = (data.get("webPages") or {}) if isinstance(data, dict) else {}
+    raw_items = web_pages.get("value") or []
+
+    results: list[dict[str, str]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("name") or item.get("title") or "").strip()
+        url = str(item.get("url") or "").strip()
+        snippet = str(item.get("summary") or item.get("snippet") or "").strip()[:360]
+        site = str(item.get("siteName") or "").strip()
+        if title and url.startswith(("http://", "https://")):
+            results.append({"title": title, "url": url, "snippet": snippet, "site": site})
+        if len(results) >= limit:
+            break
+    return results
+
+
+def search_via_tavily(
+    query: str,
+    api_key: str,
+    *,
+    max_results: int = 6,
+    base_url: str = "https://api.tavily.com/search",
+    http_client: httpx.Client | None = None,
+) -> tuple[str, list[dict[str, str]]]:
+    """调用 Tavily AI 搜索 API，返回 (摘要答案, 结构化真实链接列表)。"""
+    q = (query or "").strip()
+    key = (api_key or "").strip()
+    if not q or not key:
+        return "", []
+    limit = max(1, min(10, int(max_results)))
+    payload = {
+        "api_key": key,
+        "query": q,
+        "search_depth": "basic",
+        "max_results": limit,
+        "include_answer": True,
+    }
+
+    def _call(client: httpx.Client) -> httpx.Response:
+        return client.post(base_url, json=payload, timeout=14.0)
+
+    if http_client is not None:
+        resp = _call(http_client)
+    else:
+        with httpx.Client(timeout=16.0) as client:
+            resp = _call(client)
+
+    resp.raise_for_status()
+    body = resp.json()
+    answer = str(body.get("answer") or "").strip()
+    results: list[dict[str, str]] = []
+    for item in body.get("results") or []:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()
+        url = str(item.get("url") or "").strip()
+        snippet = str(item.get("content") or "").strip()[:360]
+        if title and url.startswith(("http://", "https://")):
+            results.append({"title": title, "url": url, "snippet": snippet, "site": ""})
+        if len(results) >= limit:
+            break
+    return answer, results
+
+
+def smart_web_search(
+    query: str,
+    *,
+    max_results: int = 5,
+    bocha_api_key: str = "",
+    bocha_api_base: str = "https://api.bochaai.com/v1/web-search",
+    tavily_api_key: str = "",
+    tavily_api_base: str = "https://api.tavily.com/search",
+    http_client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """专业 AI 搜索 API 优先（博查 -> Tavily），未配置或故障时自动降级多源中文免费搜索。"""
+    errors: list[str] = []
+    if bocha_api_key:
+        try:
+            items = search_via_bocha(
+                query,
+                bocha_api_key,
+                max_results=max_results,
+                base_url=bocha_api_base,
+                http_client=http_client,
+            )
+            if items:
+                return {"source": "bocha", "answer": "", "results": items, "errors": errors}
+        except Exception as exc:
+            errors.append(f"bocha: {str(exc)[:100]}")
+            logger.warning("博查搜索 API 调用失败，自动降级：%s", exc)
+
+    if tavily_api_key:
+        try:
+            ans, items = search_via_tavily(
+                query,
+                tavily_api_key,
+                max_results=max_results,
+                base_url=tavily_api_base,
+                http_client=http_client,
+            )
+            if items or ans:
+                return {"source": "tavily", "answer": ans, "results": items, "errors": errors}
+        except Exception as exc:
+            errors.append(f"tavily: {str(exc)[:100]}")
+            logger.warning("Tavily 搜索 API 调用失败，自动降级：%s", exc)
+
+    items = web_search(query, max_results=max_results, http_client=http_client)
+    return {"source": "web_multi_search", "answer": "", "results": items, "errors": errors}
+
+
 def fetch_webpage(
     url: str,
     max_chars: int = 5000,

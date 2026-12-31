@@ -1,4 +1,4 @@
-# 小鸡 · CHIRP v2.2.1
+# 小鸡 · CHIRP v2.2.2
 
 面向个人与职场团队的 **免 `@` 群友 + 真交付成品的多模型多模态 Skill-Agent 随身智能助手**——内置 **DeepSeek + 通义千问（阿里云百炼）+ 官方 Gemini 快慢双脑路由与熔断降级**、**活人感反客服腔风格引擎**、**群聊免 `@` 智能插话与防刷屏决策器**、**多维表格 / Excel / Word / 中文图表双轨直发交付**、**全量表格精准统计**、**安全本机远程取件**、**可热插拔 `skills/*.md` 技能引擎**、**长期记忆 + 混合向量 RAG** 与 **全链路可观测性看板**，支持 **7×24 无黑框托盘守护** 与 **免 Python 绿色便携 `.exe`**。
 
@@ -6,26 +6,31 @@
 
 ## 一、快速启动（国内免翻墙 1~2 秒秒回）
 
-- **便携绿色版（推荐公司电脑）**：解压 `dist\Chirp-v2.2.1-Windows-Portable.zip` → 复制 `.env.example` 为 `.env` 填入 API Key 与飞书凭据 → 双击 `Chirp.exe` 静默驻留右下角小鸡托盘。
+- **便携绿色版（推荐公司电脑）**：解压 `dist\Chirp-v2.2.2-Windows-Portable.zip` → 复制 `.env.example` 为 `.env` 填入 API Key 与飞书凭据 → 双击 `Chirp.exe` 静默驻留右下角小鸡托盘。
 - **本机源码托盘启动**：双击 `scripts\start_tray.vbs`。
 - **推荐 `.env` 国内免翻墙双通道配置（DeepSeek 快慢双脑 + 千问 VL 识图/联网/向量 RAG）**：
   ```env
-  PRIMARY_PROVIDER=auto
-  FALLBACK_PROVIDERS=qwen,deepseek,gemini
+  PRIMARY_PROVIDER=qwen
+  FALLBACK_PROVIDERS=deepseek,qwen,gemini
   VISION_PROVIDER=auto
   DEFAULT_STYLE=concise
   GROUP_CHAT_MODE=smart
 
-  # DeepSeek（快脑秒回 + 慢脑深度分析）
-  DEEPSEEK_API_KEY=sk-你的DeepSeek密钥
-  DEEPSEEK_MODEL=deepseek-chat
-  DEEPSEEK_REASONING_MODEL=deepseek-reasoner
-
-  # 通义千问 / 阿里云百炼（国内免翻墙识图 qwen-vl-max + 联网 + 向量 RAG + 热备）
+  # 通义千问 / 阿里云百炼（推荐默认主力：对话 + 慢脑 + VL 识图 + 强制深搜 + 向量 RAG）
   QWEN_API_KEY=sk-你的阿里云百炼密钥
   QWEN_MODEL=qwen-plus
   QWEN_REASONING_MODEL=qwen-max
   QWEN_VL_MODEL=qwen-vl-max
+
+  # 专业 AI 联网搜索 API（强烈推荐：稳定带真实可点 URL，彻底告别爬虫反爬）
+  # 国内免翻墙首选博查（https://open.bochaai.com），可选备用 Tavily（https://tavily.com）
+  BOCHA_API_KEY=
+  TAVILY_API_KEY=
+
+  # DeepSeek（可选热备）
+  DEEPSEEK_API_KEY=sk-你的DeepSeek密钥
+  DEEPSEEK_MODEL=deepseek-chat
+  DEEPSEEK_REASONING_MODEL=deepseek-reasoner
 
   # 可选：官方 Gemini（有代理时开启，支持原生扫描版 PDF 与 Transcribe 1 语音转写）
   GEMINI_API_KEY=

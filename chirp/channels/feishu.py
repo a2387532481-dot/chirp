@@ -1270,6 +1270,7 @@ class FeishuChannel(BaseChannel):
             sender_label = self._resolve_sender_name(chat_id, open_id) if chat_type == "group" else ""
             cleaned_text = ""
             mentioned_users: list[dict[str, str]] = []
+            group_post_info: dict[str, Any] | None = None
             if msg_type == "text":
                 cleaned_text, mentioned_users = parse_feishu_text_and_mentions(
                     str(getattr(message, "content", "") or ""),
@@ -1280,22 +1281,119 @@ class FeishuChannel(BaseChannel):
                 for u in mentioned_users:
                     self.storage.upsert_known_user(u["open_id"], u["name"])
             elif msg_type == "post" and chat_type == "group":
-                post_info = parse_feishu_post_content(
+                group_post_info = parse_feishu_post_content(
                     str(getattr(message, "content", "") or ""),
                     bot_open_id=self._bot_open_id,
                 )
-                cleaned_text = str(post_info.get("text") or post_info.get("title") or "").strip()
+                cleaned_text = str(group_post_info.get("text") or group_post_info.get("title") or "").strip()
 
+            session_id = f"feishu:{chat_id or open_id}"
             proactive_group_reply = False
             if chat_type == "group":
                 if chat_id:
                     self.storage.upsert_known_group(chat_id)
+
+                # 群聊静默暂存图片/文件/富文本附件（不刷屏回复），方便群友紧接着 @小鸡 识图或算表
+                received_at = time.strftime("%Y-%m-%d %H:%M:%S")
+                if msg_type == "image":
+                    try:
+                        img_meta = json.loads(str(getattr(message, "content", "") or "{}"))
+                    except ValueError:
+                        img_meta = {}
+                    image_key = str(img_meta.get("image_key") or "")
+                    if image_key:
+                        self.storage.set_kv(
+                            f"last_image_msg:{session_id}",
+                            json.dumps(
+                                {
+                                    "message_id": message_id,
+                                    "image_key": image_key,
+                                    "file_key": image_key,
+                                    "resource_type": "image",
+                                    "received_at": received_at,
+                                },
+                                ensure_ascii=False,
+                            ),
+                        )
+                        self.storage.append_group_message(chat_id, sender_label, "[发送了一张图片]")
+                    return
+
+                if msg_type == "file":
+                    try:
+                        file_meta = json.loads(str(getattr(message, "content", "") or "{}"))
+                    except ValueError:
+                        file_meta = {}
+                    file_key = str(file_meta.get("file_key") or "")
+                    file_name = str(file_meta.get("file_name") or "未命名文件")
+                    if file_key:
+                        payload_json = json.dumps(
+                            {
+                                "message_id": message_id,
+                                "file_key": file_key,
+                                "file_name": file_name,
+                                "resource_type": "file",
+                                "received_at": received_at,
+                            },
+                            ensure_ascii=False,
+                        )
+                        self.storage.set_kv(f"last_file_msg:{session_id}", payload_json)
+                        if is_image_filename(file_name):
+                            self.storage.set_kv(f"last_image_msg:{session_id}", payload_json)
+                        elif is_audio_filename(file_name):
+                            self.storage.set_kv(f"last_audio_msg:{session_id}", payload_json)
+                        self.storage.append_group_message(chat_id, sender_label, f"[发送了文件：{file_name}]")
+                    return
+
+                if msg_type == "post" and group_post_info is not None:
+                    post_files = group_post_info.get("files") or []
+                    post_images = group_post_info.get("images") or []
+                    if post_files:
+                        pf = post_files[-1]
+                        fname = str(pf.get("file_name") or "附件文件")
+                        fkey = str(pf.get("file_key") or "")
+                        self.storage.set_kv(
+                            f"last_file_msg:{session_id}",
+                            json.dumps(
+                                {
+                                    "message_id": message_id,
+                                    "file_key": fkey,
+                                    "file_name": fname,
+                                    "resource_type": "file",
+                                    "received_at": received_at,
+                                },
+                                ensure_ascii=False,
+                            ),
+                        )
+                    if post_images:
+                        pimg = post_images[-1]
+                        ikey = str(pimg.get("image_key") or "")
+                        self.storage.set_kv(
+                            f"last_image_msg:{session_id}",
+                            json.dumps(
+                                {
+                                    "message_id": message_id,
+                                    "image_key": ikey,
+                                    "file_key": ikey,
+                                    "resource_type": "image",
+                                    "received_at": received_at,
+                                },
+                                ensure_ascii=False,
+                            ),
+                        )
+
                 if cleaned_text and not cleaned_text.startswith(("/总结", "／总结")):
                     self.storage.append_group_message(chat_id, sender_label, cleaned_text)
 
                 mentioned_bot = is_bot_mentioned(mentions, self._bot_open_id)
                 is_reply_to_bot = self.storage.is_bot_message_id(parent_id)
                 mentioned_others_only = bool(mentioned_users) and not mentioned_bot
+
+                # 群聊 post 混排（如 @小鸡 + 图片/文件）直接走自然对话或识图/读文件
+                if msg_type == "post" and group_post_info is not None and mentioned_bot:
+                    if group_post_info.get("images") and not cleaned_text:
+                        cleaned_text = "/看图"
+                    elif group_post_info.get("files") and not cleaned_text:
+                        cleaned_text = "/读文件"
 
                 # 群里口语一句话切档（如“小鸡安静点 / 小鸡活跃点”）
                 nat_mode = detect_natural_mode_switch(cleaned_text, bot_name=self._bot_name)
@@ -1346,8 +1444,6 @@ class FeishuChannel(BaseChannel):
                     return
                 if open_id:
                     self.storage.set_kv("last_feishu_open_id", open_id)
-
-            session_id = f"feishu:{chat_id or open_id}"
 
             if msg_type == "text" and chat_type != "group" and is_feishu_share_text(cleaned_text):
                 self.storage.set_kv(
